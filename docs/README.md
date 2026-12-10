@@ -9,7 +9,7 @@ These Markdown files are the source of truth for the design. Change them through
 | [investor-profile-weights.md](investor-profile-weights.md) | Numbers for the three investor profiles |
 | [build-plan.md](build-plan.md) | Stack, architecture and the seven build phases |
 
-Per-module design docs go in [design/](design/), one per module, in build order.
+Per-module design docs go in [design/](design/), one per module, in build order. First: [M1 Macro and data layer](design/m1-macro-and-data-layer.md).
 
 ## Decisions made after these docs were exported (2026-12-10)
 

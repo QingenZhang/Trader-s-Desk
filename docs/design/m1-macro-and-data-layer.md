@@ -1,0 +1,428 @@
+# Design: M1 Macro module and the shared data layer
+
+Dec 10, 2026 · Troy · Status: draft for review · Build plan Phase 0 (foundation) and the M1 half of Phase 1
+
+This is the detailed design for the first two things the build plan builds: the shared data layer every module uses, and the M1 Macro dashboard with the cycle classifier as its headline. It is written so a later thread can implement it without asking questions. It contains no implementation code; table schemas and config examples are part of the design. Items marked **(guess)** are unverified assumptions, and **(open)** items need Troy's decision. Everything else was either decided by Troy or checked against a source on 2026-12-10.
+
+Related docs: [spec](../spec.md), [classifier rules](../macro-cycle-classifier.md), [investor profile weights](../investor-profile-weights.md), [build plan](../build-plan.md).
+
+## 1. Summary
+
+- **One Python package, one DuckDB file.** Ingest jobs write raw observations to DuckDB with the date each value became known (point-in-time). Engines read the store and write verdict records back. Streamlit reads only the store. Nothing calls anything else directly.
+- **M1 pulls about 30 FRED series nightly** plus one manually entered series (ISM manufacturing PMI). The classifier runs from a YAML rules file that mirrors the classifier doc exactly, so a threshold change is a config change, reviewed in a PR.
+- **Persistence and alerts are a small state machine** stored in the database: a candidate phase must hold for 2 monthly runs to be confirmed, Sahm triggers Recession at once, and the five alert rules fire only on transitions.
+- **Claude writes one short paragraph per monthly run** explaining what changed (Claude API, as Troy decided). The verdict itself is always rule-based; the paragraph never changes it.
+- **Two findings change the classifier doc** (section 9): FRED now keeps only 3 years of the ICE BofA high-yield spread, and ISM PMI history is not freely downloadable. Both break the 1970-onward backtest as written, and both have proposed substitutes for the backtest only.
+
+## 2. Scope
+
+**In scope:** project layout, storage, point-in-time model, schemas, ingestion framework and jobs for FRED/ALFRED and manual entry, refresh schedule, data quality checks, the history and percentile helper, the verdict record, M1 series catalog and transforms, classifier and rate regime implementation, persistence, alert rules, the M1 dashboard page, the Claude-written monthly note, testing, and the hooks the Phase 2 backtest needs.
+
+**Shared foundation pieces specified only to the level other modules need now:** the S&P 500 universe table, the price store and the SEC EDGAR ingest. Their columns are fixed here so later designs plug in; their source details belong to the M2, M3 and M7 designs.
+
+**Out of scope:** M2 sentiment (Fear & Greed stays a placeholder, per Troy), the backtest itself (Phase 2; only its hooks are here), hosting, and the alert channel (still open, section 10).
+
+**Decisions carried in:** Python, DuckDB, Streamlit, local first; free data only; S&P 500 only; no technicals; alerts only for major macro changes; Claude API for written parts; profile numbers as drafted.
+
+## 3. Project layout
+
+Proposed package layout for the repo. Names are suggestions; the boundaries are the design.
+
+```
+trader_desk/
+  config/
+    settings.toml          # paths, schedule, API key env var names
+    sources/fred.yaml      # series catalog (section 6.1)
+    rules/m1_classifier.yaml   # thresholds and rule definitions (section 6.3)
+  store/                   # DuckDB connection, migrations, point-in-time query helpers
+  ingest/                  # one module per source: fred.py, alfred.py, manual.py, edgar.py, prices.py, universe.py
+  engines/m1_macro/        # transforms, classifier, regime, persistence, alerts, note writer
+  dashboard/               # Streamlit app; pages/01_market.py first
+  cli.py                   # `desk ingest fred`, `desk run m1`, `desk backfill`, `desk check`
+tests/
+data/                      # git-ignored: desk.duckdb, raw/ landing files, logs/
+```
+
+- One command per job (`desk ingest fred`, `desk run m1 --as-of 2026-12-05`) so cron, a GitHub Actions schedule later, and tests all call the same entry points.
+- `data/` is never committed. The DuckDB file can be rebuilt from sources with `desk backfill`.
+- Config files are committed and are the reviewed source for thresholds, series IDs and schedule.
+
+## 4. Data layer
+
+### 4.1 Storage
+
+- **DuckDB file** `data/desk.duckdb` holds every table below. One writer at a time: jobs run sequentially under one scheduler, and the dashboard opens the file read-only. **(guess)** DuckDB's single-writer rule will not bite at this scale; if the dashboard ever needs to write (for example the ISM entry box), it writes through a short-lived read-write connection while no job is running, guarded by a lock file.
+- **Raw landing files**: each fetch also saves the raw API response under `data/raw/<source>/<yyyy-mm-dd>/` (JSON or CSV, gzip). That makes a bad parse fixable without refetching, and keeps an audit trail. Old raw files can be pruned after 90 days **(guess)**.
+- **Parquet** is used only for large bulk sources later (EDGAR company facts, daily prices for 500 names), queried by DuckDB in place. M1 needs none.
+
+### 4.2 Point-in-time model
+
+Every stored value carries three dates, so any past run can be replayed with only what was known then:
+
+| Field | Meaning | Example (October payrolls) |
+| --- | --- | --- |
+| `obs_date` | The period the value describes (first day of the period for monthly and quarterly data) | 2026-10-01 |
+| `realtime_start` | First date this value was known (the release or vintage date) | 2026-11-06 |
+| `realtime_end` | Last date it was the current value; `9999-12-31` while still current | 2026-12-04 (revised in the next report) |
+
+- A revision does not overwrite anything. The old row gets its `realtime_end` closed, and a new row starts.
+- "Latest" queries use `realtime_end = '9999-12-31'`. "As of date D" queries use `realtime_start <= D AND realtime_end >= D`. Both live in one helper in `store/` so no engine writes this SQL by hand.
+- For the live nightly pull, `realtime_start` is the date FRED reports for the observation (FRED's `realtime_start` field). For ALFRED backfills, it is the vintage date.
+- Manually entered values (ISM) use the official release date as `realtime_start`, not the entry date, and record the entry date separately.
+
+### 4.3 Schemas
+
+Core tables. Types are DuckDB types. Every table also gets `ingested_at TIMESTAMP` and `ingest_run_id` (not repeated below).
+
+**`series`**: one row per series the desk knows about. Loaded from `config/sources/fred.yaml`.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `series_key` | VARCHAR PK | Desk-internal name, such as `unrate`; stable even if the source ID changes |
+| `source` | VARCHAR | `fred`, `manual`, `derived` |
+| `source_id` | VARCHAR | FRED ID such as `UNRATE`; null for derived |
+| `title`, `units` | VARCHAR | From FRED metadata |
+| `frequency` | VARCHAR | `d`, `w`, `m`, `q` |
+| `seasonal_adj` | VARCHAR | `SA`, `NSA`, `SAAR` |
+| `module` | VARCHAR | Owning module (`m1`); shared series list several |
+| `history_start` | DATE | First observation available |
+| `stale_after_days` | INTEGER | Freshness limit for data checks (section 4.7) |
+| `notes` | VARCHAR | Free text, including licence notes |
+
+**`observations`**: every raw value, point-in-time.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `series_key` | VARCHAR | FK to `series` |
+| `obs_date` | DATE | Period start |
+| `value` | DOUBLE | Null allowed (FRED's `.` for missing) |
+| `realtime_start` | DATE | See 4.2 |
+| `realtime_end` | DATE | See 4.2 |
+| `entered_by` | VARCHAR | `fred`, `alfred`, `manual:<name>` |
+
+Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, realtime_end)` for latest-value reads.
+
+**`derived_values`**: transforms computed from `observations` (year-over-year, 3-month change, distance from 12-month low and so on). Same three-date shape as `observations`, plus `transform` (VARCHAR) and `params` (JSON). Derived values are recomputed by the engine for each as-of date rather than revised in place, so `realtime_start` is the as-of date of the run that computed them. **(guess)** Storing these is a convenience for the dashboard; the engine could compute on the fly, and the backtest will.
+
+**`ingest_runs`**: one row per job execution.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `ingest_run_id` | VARCHAR PK | ULID |
+| `job` | VARCHAR | `fred_nightly`, `alfred_backfill`, `manual_ism` |
+| `started_at`, `finished_at` | TIMESTAMP | |
+| `status` | VARCHAR | `ok`, `partial`, `failed` |
+| `rows_new`, `rows_revised` | INTEGER | |
+| `errors` | JSON | Per-series errors |
+
+**`data_checks`**: one row per check result per run (`check_name`, `series_key`, `severity` = `info`/`warn`/`fail`, `message`, `run_id`). The dashboard shows open warnings at the top of the page.
+
+**`verdicts`**: the common record every engine writes (the build plan's "verdict record").
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `verdict_id` | VARCHAR PK | ULID |
+| `module` | VARCHAR | `m1` |
+| `as_of` | DATE | Data cut-off the run used |
+| `run_kind` | VARCHAR | `monthly`, `weekly_check`, `backtest` |
+| `headline` | VARCHAR | "Late cycle, On hold" |
+| `label` | JSON | Machine-readable: `{"phase":"late","regime":"on_hold"}` |
+| `confidence` | JSON | `{"rules_met":4,"rules_total":5,"months_in_phase":7}` |
+| `evidence` | JSON | List of `{rule_id, met, value, threshold, series_key, obs_date}` |
+| `note` | VARCHAR | Claude-written paragraph; null if the call failed |
+| `config_hash` | VARCHAR | Hash of the rules YAML used, so old verdicts stay explainable after a threshold change |
+| `created_at` | TIMESTAMP | |
+
+**`m1_state`**: the classifier's persistence state, one row per monthly run (section 6.5): `as_of`, `raw_phase`, `candidate_phase`, `candidate_count`, `confirmed_phase`, `confirmed_since`, `regime`, `regime_since`, `run_kind`.
+
+**`alerts`**: `alert_id`, `rule_id`, `fired_at`, `as_of`, `before` (JSON), `after` (JSON), `message`, `m5_impact` (text), `delivered_via`, `delivered_at`, `acknowledged_at`.
+
+**Shared foundation tables** (columns fixed now, filled by later phases):
+
+- `universe`: `ticker`, `cik`, `name`, `gics_sector`, `gics_industry`, `added_date`, `removed_date`, `source`, `as_of`. Membership is stored as dated rows from day one, so survivorship history accumulates (the build plan's risk table).
+- `prices_daily`: `ticker`, `date`, `close`, `adj_close`, `volume`, `source`. Lives in Parquet once it holds 500 names.
+- `fundamentals_facts`: `cik`, `tag`, `unit`, `period_start`, `period_end`, `fiscal_period`, `form`, `filed_date`, `value`, `accession`. `filed_date` is the point-in-time date. Detailed in the M7 design.
+
+### 4.4 Ingestion framework
+
+Every job follows the same contract, so adding a source means writing one fetch-and-parse module:
+
+1. **Plan**: read the series catalog and the last stored `realtime_start` per series; request only what is new (FRED's `observation_start` set a few periods back to catch revisions **(guess: 24 months back for monthly series, 13 weeks for weekly, 10 days for daily)**).
+2. **Fetch**: HTTP with a timeout, 3 retries with exponential backoff, and a client-side rate limiter. FRED allows 120 requests per minute per key ([rate-limit profile](https://apis.io/rate-limits/fred/fred-rate-limits/), not confirmed on a FRED-published page); the limiter is set to 60 per minute to leave headroom.
+3. **Land**: write the raw response to `data/raw/`.
+4. **Parse and upsert**: turn the response into `observations` rows; close `realtime_end` on any value that changed. The upsert is idempotent: running the same job twice adds nothing.
+5. **Check**: run the data checks (4.7) for the touched series.
+6. **Record**: write the `ingest_runs` row. A failure on one series marks the run `partial` and carries on with the others.
+
+Secrets: the FRED API key and the Anthropic credentials come from environment variables named in `settings.toml`, never from committed files.
+
+### 4.5 Jobs
+
+| Job | Source | What it does |
+| --- | --- | --- |
+| `fred_nightly` | FRED API `series/observations` | Pulls new and revised observations for every catalog series |
+| `fred_metadata` | FRED API `series` | Refreshes titles, units, last-updated dates weekly; flags discontinued series |
+| `alfred_backfill` | FRED API with `realtime_start`/`realtime_end` or `vintage_dates`, `output_type=2` | One-off (and rerunnable) load of full vintage history for the backtest. Up to 2,000 vintage dates per JSON request ([FRED docs](https://fred.stlouisfed.org/docs/api/fred/series_observations.html)) |
+| `manual_ism` | Dashboard form or `desk enter ism 2026-11 48.2 --released 2026-12-01` | Records ISM manufacturing PMI (section 6.2) |
+| `universe_weekly` | SEC `company_tickers.json` plus the member list source | Phase 0 shared table; source choice deferred to the M3 design |
+| `edgar_nightly` | SEC `companyfacts.zip` | Phase 0 shared table; detailed in the M7 design |
+
+### 4.6 Refresh cadence
+
+All times US Eastern. Scheduled with cron on Troy's machine for now (build plan decision). Jobs run one after another from a single `desk nightly` command so they never contend for the DuckDB writer.
+
+| When | Job | Why then |
+| --- | --- | --- |
+| Daily 06:30 | `fred_nightly`, then data checks | FRED has the prior day's rates and spreads by then **(guess)**; also picks up any release from the day before |
+| Daily 06:45 | `m1` daily refresh (charts and derived values only, no verdict) | Keeps cards current |
+| Thursday 10:00 | `m1` weekly check | Initial claims publish Thursday 08:30 ET; checks claims, spreads and the curve for early warnings and alert rules 3 to 5 |
+| First Friday of the month, 10:00, and again the following Monday 06:45 | `m1` monthly run | The jobs report publishes 08:30 ET on most first Fridays. The Monday rerun catches anything FRED posted late. Only the first successful monthly run in a calendar month counts for persistence |
+| After ISM release (first business day, 10:00 ET) | Reminder on the dashboard to enter the PMI | ISM is manual (section 6.2) |
+| Sunday 07:00 | `fred_metadata`, `universe_weekly` | Low priority |
+
+- **(guess)** Jobs-report dates shift (holidays, government shutdowns). The monthly run therefore keys off the payrolls series itself: it runs once `PAYEMS` has a new observation for the prior month, checked at each scheduled slot, rather than trusting the calendar.
+- If the machine is asleep at the scheduled time, the next run catches up because every job asks "what is new since the last stored value", not "what happened today".
+
+### 4.7 Data quality checks
+
+Run after each ingest; results go to `data_checks` and the top of the dashboard.
+
+| Check | Rule | Severity |
+| --- | --- | --- |
+| Staleness | Latest `obs_date` older than `stale_after_days` for the series | warn |
+| Gaps | A missing period inside the history of a monthly or weekly series | warn |
+| Jumps | Change larger than 6 standard deviations of the series' own changes **(guess)** | warn |
+| Discontinued | FRED metadata says the series ended, or its notes mention discontinuation | fail |
+| Rule input missing | Any classifier input has no value for the as-of month | fail: the monthly run still writes a verdict, but marks the affected rules "no data" and shows it |
+| History truncation | Earliest available `obs_date` is later than the catalog's `history_start` | warn (this is how the ICE BofA change in section 9 would have been caught) |
+
+### 4.8 History and percentile helper
+
+One store-level function used by every dashboard card (the spec's "every number shows its history" principle):
+
+- **Input:** `series_key` (raw or derived), `as_of`, lookback (`10y`, `20y`, or `full`).
+- **Output:** the series up to `as_of` (point-in-time), latest value and its date, change over 1, 3 and 12 periods, percentile of the latest value within the lookback window, and min, median and max of the window.
+- **Percentile definition:** share of observations in the window at or below the latest value, 0 to 100. Computed on the series' native frequency. **(guess)** 20 years is the default lookback for M1, because 10 years would sit entirely inside the post-2008 low-rate period.
+
+## 5. Claude API use in M1
+
+Troy decided to use the Claude API for written parts. M1's written part is small:
+
+- **What it writes:** a note of at most 120 words per monthly run, and per alert, explaining what changed since the last run and which rules moved, in plain language. It may not change the verdict and may not give investment advice.
+- **Input:** the current and previous verdict records, the evidence lists, and the values of the changed indicators. No free web content, so the note is grounded only in stored data.
+- **Model and settings:** `claude-opus-5-5` (the current default model), effort `low` because the task is short and fully specified, structured output with fields `note` and `rules_mentioned`, and the server-side refusal fallback (`fallbacks: "default"`) turned on. A check after the call confirms every rule it mentions exists in the evidence; otherwise the note is dropped.
+- **Cost:** about 12 calls a year plus alerts, a few thousand tokens each, so well under a dollar a year at current prices **(guess)**.
+- **Failure:** if the call fails, the verdict is written with `note = null` and the dashboard shows the rule checklist only. The monthly run never fails because of the note.
+- **Backtest:** no notes are generated for backtest runs.
+
+## 6. M1 Macro module
+
+### 6.1 Series catalog
+
+The classifier's nine inputs first, then the dashboard-only series the spec lists. FRED IDs were taken from the classifier doc and the spec; the ones marked "verified" were checked on FRED on 2026-12-10, the rest are **(guess)** until the first `fred_metadata` run confirms them (the job fails loudly on any unknown ID).
+
+**Classifier inputs**
+
+| Key | Indicator | Source ID | Freq | Used by rules | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `unrate` | Unemployment rate | `UNRATE` | m | E2, L1 | |
+| `sahm` | Sahm rule, real-time | `SAHMREALTIME` | m | R1, alert 3 | Already real-time by construction |
+| `claims_4wk` | Initial claims, 4-week average | `IC4WSA` | w | R2 | |
+| `ism_mfg` | ISM manufacturing PMI | manual | m | R4, E1 | Not on FRED since 2016 ([FRED notice](https://news.research.stlouisfed.org/2016/06/institute-for-supply-management-data-to-be-removed-from-fred/)) |
+| `indpro` | Industrial production | `INDPRO` | m | R4 | |
+| `curve_10y3m` | 10-year minus 3-month Treasury | `T10Y3M` | d | E3, L3, alert 4 | Daily from 1982 **(guess)**; monthly average used by rules |
+| `hy_oas` | ICE BofA US high-yield spread | `BAMLH0A0HYM2` | d | R3, E4, L5, alert 5 | Verified: FRED keeps only the last 3 years since April 2026 ([FRED series page](https://fred.stlouisfed.org/series/BAMLH0A0HYM2/analysis-correlation-spy-vol)); internal use only per ICE's terms. See section 9 |
+| `core_pce` | Core PCE price index | `PCEPILFE` | m | L2 | Year-over-year computed by the engine |
+| `fed_funds` | Effective fed funds rate | `DFF` (daily), `FEDFUNDS` (monthly) | d, m | L4, regime | |
+| `ust_2y` | 2-year Treasury yield | `DGS2` | d | Regime (market path proxy) | Build plan picked "2-year minus fed funds" as the proxy |
+
+**Backtest substitutes** (stored now so the Phase 2 backtest has them; not used by the live classifier until Troy approves, section 9)
+
+| Key | Indicator | Source ID | Replaces | Notes |
+| --- | --- | --- | --- | --- |
+| `baa_10y` | Moody's Baa yield minus 10-year Treasury | `BAA10Y` (daily), or `BAA` minus `GS10` (monthly, longer) | `hy_oas` before its 3-year window | Investment-grade, not high-yield; thresholds must be rescaled **(guess)** |
+| `cfnai` | Chicago Fed National Activity Index | `CFNAI` | `ism_mfg` history | Free from 1967 **(guess)**; a broad activity index, not a survey |
+| `curve_gs10_tb3ms` | 10-year minus 3-month, monthly | `GS10` minus `TB3MS` | `curve_10y3m` before 1982 | |
+
+**Dashboard-only series** (spec's M1 list; shown as cards, not used by rules)
+
+| Group | Series (source ID) |
+| --- | --- |
+| Growth | Real GDP growth (`A191RL1Q225SBEA`), retail sales (`RSAFS`), ISM services (manual, optional) |
+| Labor | Nonfarm payrolls (`PAYEMS`, also the monthly-run trigger) |
+| Inflation | CPI (`CPIAUCSL`), core CPI (`CPILFESL`), 5-year breakeven (`T5YIE`) |
+| Rates | 10-year yield (`DGS10`), 10y minus 2y (`T10Y2Y`), real 10-year yield (`DFII10`) |
+| Liquidity and credit | Fed balance sheet (`WALCL`), M2 (`M2SL`), investment-grade spread (`BAMLC0A0CM`, same ICE 3-year limit), NFCI (`NFCI`) |
+| Other | Dollar index (`DTWEXBGS`), WTI oil (`DCOILWTICO`), corporate profits (`CP`) |
+| Reference | NBER recession indicator (`USREC`) for chart shading and the backtest |
+
+About 30 series in total, so the nightly pull is about 30 requests, well under the rate limit.
+
+### 6.2 ISM PMI manual entry
+
+ISM publishes the manufacturing PMI on the first business day of each month in a free report on ismworld.org. FRED removed ISM data in 2016, and ISM's own historical data is not free in bulk **(guess)**.
+
+- The dashboard shows an "Enter ISM PMI" box from the release day until a value is entered, with the month pre-filled. CLI entry is the alternative.
+- Validation: value between 25 and 75, month not already entered (a correction replaces it and keeps the old row closed, as with any revision).
+- Until a month's PMI is entered, rules R4 and E1 show "no data" and count as not met; the verdict says which rules lacked data.
+- **Initial history:** the live rules need at least 4 months (E1 looks back 3 months). Troy types in the last 12 months once from ISM's monthly reports **(guess: about 10 minutes)**.
+
+### 6.3 Rules configuration
+
+The classifier doc is the source of truth for thresholds; `config/rules/m1_classifier.yaml` is its machine copy. A test (section 8) fails if the two disagree on any number, so a change to one without the other cannot merge. Example shape:
+
+```yaml
+version: 0.1
+phases:
+  recession:
+    order: 1
+    needs: 2            # of 4
+    rules:
+      R1: {series: sahm, test: level_gte, value: 0.5, immediate: true}
+      R2: {series: claims_4wk, test: pct_above_low, window: 52w, value: 20}
+      R3: {any:
+            - {series: hy_oas, test: level_gt, value: 6.0}
+            - {series: hy_oas, test: change_gte, window: 3m, value: 2.0}}
+      R4: {all:
+            - {series: ism_mfg, test: level_lt, value: 45}
+            - {series: indpro, test: yoy_lt, value: 0}}
+  early:
+    order: 2
+    needs: 3            # of 4
+    only_within_months_after: {phase: recession, months: 18}
+    rules:
+      E1: {all:
+            - {series: ism_mfg, test: change_gte, window: 3m, value: 3}
+            - {series: ism_mfg, test: level_lt, value: 50, at: start_of_window}}
+      # E2 to E4 ...
+  late:
+    order: 3
+    needs: 3            # of 5
+    rules: {}           # L1 to L5 ...
+  mid: {order: 4, default: true}
+persistence: {confirm_runs: 2, immediate_exits: [R1]}
+regime:
+  window: 6m
+  move_threshold: 0.5
+  market_path: {proxy: ust_2y_minus_fed_funds, threshold: 0.5}
+```
+
+- Rule tests are a small fixed vocabulary (`level_gt`, `level_gte`, `level_lt`, `change_gte`, `change_lte`, `yoy_lt`, `yoy_gt`, `pct_above_low`, `within_of_low`, `inverted_within`), plus `any` and `all`. Adding a test type is a code change; changing a number is a config change.
+- Each rule records its inputs and the value compared, which becomes the evidence list.
+
+### 6.4 Classifier run
+
+For a given `as_of` date (today for live runs, any past date for the backtest):
+
+1. **Assemble inputs.** For each input, read the point-in-time series as of `as_of`. Daily and weekly series are turned into monthly values by averaging over the calendar month **(guess: average rather than month-end, to reduce noise)**. The "current month" for monthly data is the latest month published by `as_of`, which is usually the prior month.
+2. **Compute transforms** listed in the rules file (year-over-year, 3-month change, distance from 12-month or 52-week low, "inverted at any point in the past 24 months").
+3. **Evaluate rules.** Each rule returns met, not met, or no data, with its value and threshold.
+4. **Pick the raw phase.** Test phases in order Recession, Early, Late; the first whose count of met rules reaches its `needs` wins; otherwise Mid. Early is only eligible within 18 months after the last confirmed Recession, taken from `m1_state`.
+5. **Compute the regime** (6.6).
+6. **Apply persistence** (6.5) to get the confirmed phase.
+7. **Write** the verdict record and the `m1_state` row; evaluate alert rules (6.7); request the Claude note (5).
+8. **Confidence** is reported as "rules met of rules in the confirmed phase", plus months in the confirmed phase. For Mid, which has no rules, confidence shows how far the nearest other phase is from its threshold, for example "Mid; Late 2 of 5, needs 3" **(guess: this reads better than a blank)**.
+
+The weekly check runs steps 1 to 4 on the latest data and stores a `weekly_check` verdict. It can raise alerts 3 to 5 and show "early warning: Recession rules 1 of 4 met" on the page, but it never changes `m1_state` (the classifier doc: a weekly check cannot change the phase on its own).
+
+### 6.5 Persistence
+
+State kept in `m1_state` after each monthly run:
+
+| Situation | Result |
+| --- | --- |
+| Raw phase equals confirmed phase | No change; candidate cleared |
+| Raw phase differs, and equals the existing candidate | Candidate count + 1; at 2, the candidate becomes the confirmed phase and alert 1 fires |
+| Raw phase differs from both | It becomes the new candidate with count 1 |
+| R1 (Sahm) met | Confirmed phase becomes Recession at once, candidate cleared, alerts 1 and 3 fire |
+| A monthly run is missed | Count does not advance; "2 runs in a row" means 2 consecutive calendar months with a run |
+
+Months in phase counts from `confirmed_since`. The classifier doc's open question (should Late need 3 runs?) is a single config value, `confirm_runs`, which can become per-phase later without schema change.
+
+### 6.6 Rate regime
+
+- **Fed action:** change in the monthly average fed funds rate over the last 6 months. Down 0.5 points or more is Easing; up 0.5 or more is Tightening; otherwise On hold.
+- **Market path proxy:** 2-year Treasury yield minus the fed funds rate, monthly average. Below -0.5 means the market prices cuts; above +0.5 means it prices hikes **(guess: the 2-year minus fed funds spread is a rough stand-in for 12-month expectations, and the same 0.5 threshold is not calibrated)**.
+- **Combination:** if the two point in opposite directions (one says Easing and the other Tightening, or Fed action On hold while the market path clearly signals a move), the market path wins, as the classifier doc says.
+- **Persistence:** the doc does not set one for the regime. Proposed: none, because the 6-month window already smooths it, but the alert for a regime change (alert 2) fires only on monthly runs **(guess)**.
+- Quantitative tightening (the open question in the classifier doc) is shown on the page as the Fed balance sheet card but does not count toward the regime until Troy decides.
+
+### 6.7 Alert rules
+
+The classifier doc's five events are the only alerts. Each fires on a transition only, never repeatedly while the condition holds.
+
+| # | Event | Evaluated | Fires when | Re-arms when |
+| --- | --- | --- | --- | --- |
+| 1 | Confirmed phase change | Monthly | `confirmed_phase` differs from the previous month's | Next change |
+| 2 | Rate regime change | Monthly | `regime` differs from the previous month's | Next change |
+| 3 | Sahm rule triggers | Monthly and weekly | `sahm` crosses from below 0.5 to 0.5 or above | It falls back below 0.5 **(guess: below 0.4, to avoid flapping)** |
+| 4 | Curve un-inverts after 6+ months inverted | Weekly | Monthly average of `curve_10y3m` turns positive after at least 6 consecutive negative months | It is inverted again for 6 months |
+| 5 | High-yield spread widens 1.5+ points within one month | Weekly | Latest daily `hy_oas` minus its minimum over the previous 21 trading days is at least 1.5 **(guess on the measurement window)** | 30 days after firing |
+
+- **Content** (from the classifier doc): which rule fired, values before and after, and what M5 would change. Until M5 exists, the last part is the profile doc's cycle-response row for the new phase, for each profile, stated as text ("Balanced would move 10 points to defensive").
+- **Delivery:** written to `alerts` and shown as a banner at the top of the dashboard until acknowledged. External delivery waits for the alert-channel decision **(open)**; the sender is a separate function behind an interface so email or Slack can be added without touching the rules.
+- **Backtest runs never send alerts**; they record them in the backtest results so the Phase 2 review can count false alarms.
+
+### 6.8 Dashboard: the Market page, M1 half
+
+Order follows the classifier doc's headline description. Built with Streamlit and Plotly.
+
+1. **Status strip:** data freshness ("FRED updated 06:31 today"), any open data-check warnings, any unacknowledged alert banner, and the ISM entry reminder when due.
+2. **Headline:** large type, for example "Late cycle · On hold", with "4 of 5 rules · 7 months in phase" beneath, and the Claude note under that.
+3. **Rule checklist:** one row per rule of the confirmed phase and of the nearest competing phase: rule text, current value, threshold, met (green) or not (grey), or no data (amber). A toggle shows all 13 rules.
+4. **Phase history strip:** a horizontal band of confirmed phases by month since the start of stored history, with NBER recessions shaded. Before the backtest exists, the strip starts at the first live run.
+5. **Indicator cards:** one per series in 6.1, grouped as in the spec (growth, labor, inflation, rates, liquidity and credit, other). Each card shows the latest value and date, change, 20-year percentile, and a 5-year sparkline; clicking opens the full chart with NBER shading and the rule threshold drawn as a line where one applies.
+6. **Weekly early-warning box:** the latest weekly check's Recession rule count and anything that moved since the monthly run.
+
+The page reads only from the store, so it loads instantly and shows the last good state when a job fails. M2's half (Fear & Greed placeholder, valuation) sits below it in the Phase 1 build.
+
+## 7. Phase 2 backtest hooks
+
+The backtest is a later phase, but the design makes it cheap:
+
+- The classifier is a pure function of `(as_of, store, rules config)`, so the backtest is a loop over month-ends calling the same code with `run_kind = backtest`, writing to `verdicts` and a separate `m1_state_backtest`.
+- `alfred_backfill` loads vintages for every classifier input. **(guess)** ALFRED vintage coverage for many series starts in the 1990s or later; for earlier months, the backtest uses the first-release value where ALFRED has it and the current value otherwise, and flags those months as "revised data" in the results.
+- The backtest's pass bar and train/test split come from the classifier doc and are not restated here.
+
+## 8. Testing
+
+| Layer | Tests |
+| --- | --- |
+| Point-in-time store | Revision handling (a changed value closes the old row and opens a new one), idempotent reruns, "as of" queries return the value known on that date and not a later revision |
+| Ingestion | Parsing of recorded FRED responses (fixtures saved from real calls, including `.` missing values and revisions); retry and rate limiter behavior with a fake clock; partial failure marks the run `partial` and keeps other series |
+| Transforms | Each transform against hand-computed values on short synthetic series (year-over-year, 3-month change, distance from 52-week low, "inverted within 24 months") |
+| Rules | One test per rule at, just above and just below its threshold; `no data` handling; `any`/`all` composition |
+| Phase selection | Order (Recession wins over Late when both qualify), Early only within 18 months of a Recession, Mid default |
+| Persistence | Table in 6.5 as cases, including the Sahm immediate exit and a missed month |
+| Regime | Fed-action cases, market-path override when they disagree |
+| Alerts | Each rule fires once on its transition, not while the condition holds, and re-arms as specified; backtest runs never deliver |
+| Config parity | The YAML thresholds match the numbers in `docs/macro-cycle-classifier.md` (parsed from the doc's rule lines) |
+| Golden months | Five or six historical months with known inputs (for example a month inside 2008 and one in mid-2019) produce the expected raw phase; inputs are stored as fixtures so the test needs no network **(guess: which months; chosen when implementing)** |
+| Claude note | The call is mocked in tests; one test checks a note mentioning a rule not in the evidence is rejected; a failed call leaves `note` null and the run succeeds |
+| Dashboard | A smoke test renders the page against a fixture database without errors |
+
+No test calls FRED or the Claude API. A separate `desk check --live` command does one real FRED call and one metadata check for manual use.
+
+**Milestone checks from the build plan:** M1.1 is met when every catalog series loads with history and percentile; M1.2 when `desk run m1` prints "phase, regime, n of m rules, months in phase" and matches a hand check of the rules on that month's data; M1.4 when the page in 6.8 renders from the store.
+
+## 9. Findings that change the classifier doc
+
+Checked on 2026-12-10. These affect the rules as written; proposed handling is below and needs Troy's yes before the classifier doc is edited.
+
+1. **High-yield spread history.** FRED's `BAMLH0A0HYM2` holds only the last 3 years of data since April 2026 (ICE's licensing), per the [series page](https://fred.stlouisfed.org/series/BAMLH0A0HYM2/analysis-correlation-spy-vol). Live rules R3, E4 and L5 and alert 5 still work, since they look back at most 12 months. The 1970-onward backtest cannot use it.
+   **Proposal:** keep the high-yield spread for live use, and store the Moody's Baa minus 10-year spread (`BAA10Y`, and `BAA` minus `GS10` before it) for the backtest with thresholds rescaled to that series' own history. The desk also starts accumulating its own high-yield history from now on, since stored observations are never deleted.
+2. **ISM PMI history.** ISM data left FRED in 2016 and is not freely downloadable in bulk **(guess on the bulk part)**. Live use works through manual entry (6.2), but the backtest needs 50 years of it for R4 and E1.
+   **Proposal:** for the backtest only, substitute the Chicago Fed National Activity Index (`CFNAI`), with thresholds rescaled, and report the backtest both with and without the two ISM rules.
+3. **Curve history.** `T10Y3M` starts in 1982 **(guess)**. For earlier backtest months, use monthly 10-year minus 3-month bill (`GS10` minus `TB3MS`). This one needs no threshold change.
+
+## 10. Open questions
+
+- [ ] **(open)** Approve the three backtest substitutes in section 9, or prefer a shorter backtest window (for example 1997 onward) that avoids rescaling?
+- [ ] **(open)** Alert channel: dashboard banner only for now, or email (simplest to add next)? Needed before alerts leave the dashboard.
+- [ ] **(open)** Rate regime: is "2-year minus fed funds beyond ±0.5" an acceptable market-path proxy, given it is uncalibrated?
+- [ ] **(open)** Should the dashboard store derived values (4.3) or compute them on each page load? Storing is simpler to show; computing avoids a second copy.
+- [ ] Carried from the classifier doc and still open: persistence for Late (2 or 3 runs), quantitative tightening and the regime, a single recession-probability number, valuation as a rule input.
+
+## 11. Guesses in this design
+
+Revision lookback windows for the nightly pull; FRED's morning availability time; DuckDB single-writer being a non-issue; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s; golden test months; time for Troy to enter 12 months of PMI.
