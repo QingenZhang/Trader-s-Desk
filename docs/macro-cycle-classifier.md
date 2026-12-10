@@ -1,0 +1,103 @@
+# Macro cycle classifier: v0.1 rules
+
+Dec 10, 2026 · Troy · Exported from the [original Claude Doc](https://claude.ai/artifact/Nc5LLX7VjM8Uct4ujjne8g). This file is now the source of truth; change it through pull requests.
+
+The classifier labels the US economy with one of four cycle phases and one of three rate regimes, once a month, from fixed rules anyone can check. It is the headline of the macro dashboard (M1) and the main input to the portfolio constructor (M5). Every threshold here is a starting guess, to be calibrated against history before it drives allocation.
+
+## Output and dashboard headline
+
+- **Cycle phase:** Early, Mid, Late or Recession.
+- **Rate regime:** Easing, On hold or Tightening.
+- **Confidence:** how many of the phase's rules are met (for example 4 of 5), plus months in the current phase.
+- **Run cadence:** monthly, after the jobs report; a weekly check on claims, spreads and the curve can raise an early warning but not change the phase on its own.
+
+The dashboard opens with this verdict in large type, for example "Late cycle, On hold, 4 of 5 rules, 7 months". Under it sit the rule checklist (each rule green or grey with its current value), a strip of past phases since 1970, and only then the detailed indicator charts.
+
+## Inputs
+
+Nine indicators, all free. FRED series IDs are from memory and need checking before build; ISM PMI is no longer on FRED and comes from ISM's monthly release.
+
+| Indicator | Source (FRED ID) | Transform used by the rules |
+| --- | --- | --- |
+| Unemployment rate | FRED `UNRATE` | Distance from its 12-month low; direction over 3 months |
+| Sahm rule indicator | FRED `SAHMREALTIME` | Level (0.5 or more = triggered) |
+| Initial jobless claims, 4-week average | FRED `IC4WSA` | Percent above its 52-week low |
+| ISM manufacturing PMI | ISM release | Level vs 50; change over 3 months |
+| Industrial production | FRED `INDPRO` | Year-over-year change and its direction |
+| Yield curve, 10-year minus 3-month | FRED `T10Y3M` | Level; whether it was inverted in the past 24 months |
+| High-yield credit spread | FRED `BAMLH0A0HYM2` | Level; change over 3 months |
+| Core PCE inflation | FRED `PCEPILFE` | Year-over-year change vs the 2% target |
+| Fed funds rate | FRED `FEDFUNDS` (or `DFF` daily) | Change over 6 months |
+
+Market-implied rate path (CME FedWatch or fed funds futures) is a tenth input for the rate regime only. **(open)** No free official API; may need a proxy such as the 2-year yield minus fed funds.
+
+## Phase rules
+
+The phases are tested in a fixed order (Recession, then Early, then Late) and the first one whose threshold is met wins; if none is met, the phase is Mid. All thresholds are **(guess)** starting values.
+
+**Recession** (needs 2 of 4)
+
+- R1: Sahm rule indicator is 0.5 or higher.
+- R2: claims 4-week average is 20% or more above its 52-week low.
+- R3: high-yield spread is above 6.0% or has widened 2.0 points in 3 months.
+- R4: ISM PMI below 45 and industrial production down year over year.
+
+**Early** (needs 3 of 4, and only within 18 months after a Recession phase)
+
+- E1: ISM PMI has risen 3 points or more over 3 months, from below 50.
+- E2: unemployment has stopped rising (3-month change at or below 0).
+- E3: yield curve 10y minus 3m is above 1.0 point.
+- E4: high-yield spread has narrowed over 3 months.
+
+**Late** (needs 3 of 5)
+
+- L1: unemployment within 0.3 points of its 12-month low and no longer falling.
+- L2: core PCE inflation above 2.5%.
+- L3: yield curve 10y minus 3m below 0.25, or inverted at any point in the past 24 months.
+- L4: Fed tightening, or on hold after hikes totalling 1.0 point or more in the prior 18 months.
+- L5: high-yield spread up 0.75 points or more over 3 months, from its 12-month low.
+
+**Mid** (default)
+
+- None of the above thresholds met. Typically growth steady, PMI near or above 50, unemployment falling or flat, curve positive.
+
+## Rate regime rules
+
+The regime comes from what the Fed has done over 6 months, overridden by what the market expects when the two clearly disagree. Thresholds are **(guess)**.
+
+| Regime | Rule |
+| --- | --- |
+| Easing | Fed funds down 0.5 points or more over 6 months, or the market prices 0.5 points or more of cuts over the next 12 months |
+| Tightening | Fed funds up 0.5 points or more over 6 months, or the market prices 0.5 points or more of hikes over the next 12 months |
+| On hold | Neither of the above |
+
+If the 6-month change and the market path point opposite ways, the market path wins, because it leads the Fed's actions by a few months. **(open)** Whether a falling Fed balance sheet (quantitative tightening) should count toward Tightening.
+
+## Persistence and major-change alerts
+
+A phase changes only after the new reading holds for 2 monthly runs in a row, so one noisy data release cannot flip the allocation. The one exception: Recession takes effect at once when R1 (Sahm rule) is met.
+
+These are the only events that send an alert. Everything else waits for the weekly briefing.
+
+1. A confirmed change of cycle phase.
+2. A change of rate regime.
+3. The Sahm rule triggering.
+4. The yield curve un-inverting after 6 or more months inverted (historically close to recession onset).
+5. The high-yield spread widening 1.5 points or more within one month. **(guess)**
+
+Each alert names the rule that fired, the values before and after, and what M5 would change in the allocation as a result.
+
+## Validation and open questions
+
+Before the classifier drives allocation, it is run month by month on history from 1970 using only data available at the time (FRED's ALFRED vintages), and checked against NBER recession dates.
+
+- Pass bar **(guess)**: flags Recession within 3 months of each NBER start, with no more than one false Recession signal per decade.
+- Phase durations should look plausible: Early 1 to 2 years, Mid several years, Late 1 to 2 years.
+- Thresholds are tuned once on 1970 to 2005 and checked untouched on 2006 to today, to avoid fitting the past.
+
+**Open questions**
+
+- [ ] Is 2 consecutive months the right persistence, or should Late also need 3?
+- [ ] Should valuation or earnings (S&P 500 forward EPS revisions) be a rule input, or stay in M2 only?
+- [ ] Does Troy want a single "recession probability" number beside the phase label?
+- [ ] Which proxy to use for the market-implied rate path?
