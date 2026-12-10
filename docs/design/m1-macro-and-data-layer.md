@@ -236,7 +236,7 @@ The classifier's nine inputs first, then the dashboard-only series the spec list
 | `fed_funds` | Effective fed funds rate | `DFF` (daily), `FEDFUNDS` (monthly) | d, m | L4, regime | |
 | `ust_2y` | 2-year Treasury yield | `DGS2` | d | Regime (market path proxy) | Build plan picked "2-year minus fed funds" as the proxy |
 
-**Backtest substitutes** (stored now so the Phase 2 backtest has them; not used by the live classifier until Troy approves, section 9)
+**Backtest substitutes** (approved for the Phase 2 backtest only; the live classifier keeps the inputs above, section 9)
 
 | Key | Indicator | Source ID | Replaces | Notes |
 | --- | --- | --- | --- | --- |
@@ -407,7 +407,7 @@ No test calls FRED or the Claude API. A separate `desk check --live` command doe
 
 ## 9. Findings that change the classifier doc
 
-Checked on 2026-12-10. These affect the rules as written; proposed handling is below and needs Troy's yes before the classifier doc is edited.
+Checked on 2026-12-10. **Troy approved the substitutes below on 2026-12-10**, and the classifier doc's validation section now records them.
 
 1. **High-yield spread history.** FRED's `BAMLH0A0HYM2` holds only the last 3 years of data since April 2026 (ICE's licensing), per the [series page](https://fred.stlouisfed.org/series/BAMLH0A0HYM2/analysis-correlation-spy-vol). Live rules R3, E4 and L5 and alert 5 still work, since they look back at most 12 months. The 1970-onward backtest cannot use it.
    **Proposal:** keep the high-yield spread for live use, and store the Moody's Baa minus 10-year spread (`BAA10Y`, and `BAA` minus `GS10` before it) for the backtest with thresholds rescaled to that series' own history. The desk also starts accumulating its own high-yield history from now on, since stored observations are never deleted.
@@ -417,7 +417,7 @@ Checked on 2026-12-10. These affect the rules as written; proposed handling is b
 
 ## 10. Open questions
 
-- [ ] **(open)** Approve the three backtest substitutes in section 9, or prefer a shorter backtest window (for example 1997 onward) that avoids rescaling?
+- [x] Backtest substitutes in section 9: approved by Troy (2026-12-10). The backtest runs from 1970 with rescaled thresholds and reports results with and without the ISM rules.
 - [ ] **(open)** Alert channel: dashboard banner only for now, or email (simplest to add next)? Needed before alerts leave the dashboard.
 - [ ] **(open)** Rate regime: is "2-year minus fed funds beyond ±0.5" an acceptable market-path proxy, given it is uncalibrated?
 - [ ] **(open)** Should the dashboard store derived values (4.3) or compute them on each page load? Storing is simpler to show; computing avoids a second copy.

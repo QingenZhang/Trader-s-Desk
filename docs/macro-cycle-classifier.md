@@ -94,6 +94,7 @@ Before the classifier drives allocation, it is run month by month on history fro
 - Pass bar **(guess)**: flags Recession within 3 months of each NBER start, with no more than one false Recession signal per decade.
 - Phase durations should look plausible: Early 1 to 2 years, Mid several years, Late 1 to 2 years.
 - Thresholds are tuned once on 1970 to 2005 and checked untouched on 2006 to today, to avoid fitting the past.
+- **Backtest substitutes (decided 2026-12-10):** FRED keeps only 3 years of the high-yield spread and has no ISM PMI, so the backtest uses Moody's Baa minus 10-year Treasury (`BAA10Y`, and `BAA` minus `GS10` before it) for the high-yield rules, the Chicago Fed National Activity Index (`CFNAI`) for the ISM rules, and `GS10` minus `TB3MS` for the curve before 1982. Thresholds for the substitutes are rescaled to their own history, and results are reported with and without the ISM rules. The live classifier keeps the inputs in the table above. Details: [M1 design, section 9](design/m1-macro-and-data-layer.md#9-findings-that-change-the-classifier-doc).
 
 **Open questions**
 
