@@ -138,7 +138,7 @@ Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, rea
 | `label` | JSON | Machine-readable: `{"phase":"late","regime":"on_hold"}` |
 | `confidence` | JSON | `{"rules_met":4,"rules_total":5,"rules_no_data":0,"months_in_phase":7}` |
 | `provisional` | BOOLEAN | True when any rule lacked data and that could have changed the raw phase (6.4) |
-| `evidence` | JSON | List of `{rule_id, met, value, threshold, series_key, obs_date}` |
+| `evidence` | JSON | One entry per rule: `{rule_id, status, conditions}`, where `status` is `met`, `not_met` or `no_data` (6.3.2) and `conditions` lists each part as `{series_key, transform, month, value, threshold_key, threshold, status}`. A missing input has `value` null and `status` `no_data` |
 | `note` | VARCHAR | Claude-written paragraph; null if the call failed |
 | `config_hash` | VARCHAR | Hash of the rules YAML used, so old verdicts stay explainable after a threshold change |
 | `created_at` | TIMESTAMP | |
@@ -185,12 +185,13 @@ All times US Eastern. Scheduled with cron on Troy's machine for now (build plan 
 | When | Job | Why then |
 | --- | --- | --- |
 | Daily 06:30 | `fred_nightly`, then data checks | FRED has the prior day's rates and spreads by then **(guess)**; also picks up any release from the day before |
-| Thursday 10:00 | `m1` weekly check | Initial claims publish Thursday 08:30 ET; checks claims, spreads and the curve for early warnings and alert rules 3 to 5 |
-| First Friday of the month, 10:00, and again the following Monday 06:45 | `m1` monthly run | The jobs report publishes 08:30 ET on most first Fridays. The Monday rerun runs only if Friday's verdict was provisional, Friday's run failed, or an input has a new vintage since; it replaces Friday's verdict as described in 6.5.2 |
+| Thursday 10:00 | `m1` weekly check (fetches its inputs first) | Initial claims publish Thursday 08:30 ET, after the 06:30 pull, so the check runs its own fetch first; checks claims, spreads and the curve for early warnings and alert rules 3 to 5 |
+| First Friday of the month, 10:00, and again the following Monday 06:45 | `m1` monthly run (fetches its inputs first) | The jobs report publishes 08:30 ET on most first Fridays. The Monday rerun runs only if Friday's verdict was provisional, Friday's run failed, or an input has a new vintage since; it replaces Friday's verdict as described in 6.5.2 |
 | After ISM release (first business day, 10:00 ET) | Reminder on the dashboard to enter the PMI | ISM is manual (section 6.2) |
 | Sunday 07:00 | `fred_metadata`, `universe_weekly` | Low priority |
 
 - **(guess)** Jobs-report dates shift (holidays, government shutdowns). The monthly run therefore keys off the payrolls series itself: it runs once `PAYEMS` has a new observation for the prior month, checked at each scheduled slot, rather than trusting the calendar.
+- **Every `m1` run fetches before it evaluates.** `desk run m1` (monthly, weekly or redo) starts with the same ingest as `fred_nightly`, limited to the classifier inputs and `PAYEMS`, so it sees releases published after the 06:30 pull (payrolls at 08:30 on Friday, claims at 08:30 on Thursday). Only then does the monthly run check whether `PAYEMS` has the prior month. The fetch is the normal idempotent ingest (4.4), so running it twice in a morning adds nothing.
 - If the machine is asleep at the scheduled time, the next run catches up because every job asks "what is new since the last stored value", not "what happened today".
 
 ### 4.7 Data quality checks
@@ -285,8 +286,8 @@ The classifier doc is the source of truth for thresholds; `config/rules/m1_class
 
 #### 6.3.1 Monthly values and transforms
 
-- **Month m** is the latest month with a published value for that series as of `as_of`. Each series has its own m (payrolls and unemployment are usually one month behind `as_of`, core PCE two).
-- **Daily series** (`hy_oas`, `curve_10y3m`, `ust_2y`) become monthly values by the calendar-month mean. A month needs at least 10 daily values, otherwise it is missing. **Weekly claims** are used at their native weekly frequency (R2 says "52-week").
+- **Month m** depends on the series' frequency. Monthly and quarterly series: the latest month with a published value as of `as_of` (payrolls and unemployment are usually one month behind `as_of`, core PCE two). Daily series: the last complete calendar month before the month of `as_of`, so the partial current month is never used by a rule; on a jobs-report Friday that is the prior month. Weekly claims: the latest published week.
+- **Daily series** (`hy_oas`, `curve_10y3m`, `ust_2y`) become monthly values by the calendar-month mean. A complete month with fewer than 10 daily values (a data outage, not the calendar) is missing. **Weekly claims** are used at their native weekly frequency (R2 says "52-week").
 - **Monthly fed funds** uses `FEDFUNDS` (already a monthly mean); `DFF` is only for the daily card.
 - Transforms, all computed on the fly (4.3). x(m-k) means the monthly value k months before m.
 
@@ -294,7 +295,6 @@ The classifier doc is the source of truth for thresholds; `config/rules/m1_class
 | --- | --- | --- |
 | `level` | x(m) | x(m) |
 | `change_3m` | x(m) - x(m-3) | x(m), x(m-3) |
-| `change_6m` | x(m) - x(m-6) | x(m), x(m-6) |
 | `level_3m_ago` | x(m-3) | x(m-3) |
 | `yoy_pct` | 100 × (x(m) / x(m-12) - 1) | x(m), x(m-12) |
 | `above_low_12m` | x(m) - min(x(m-11) … x(m)), in points | at least 10 of the 12 months, including x(m) |
@@ -303,7 +303,7 @@ The classifier doc is the source of truth for thresholds; `config/rules/m1_class
 | `pct_above_low_52w` | 100 × (x(w) / min(x(w-51) … x(w)) - 1) on the latest weekly value w | at least 48 of the 52 weeks, including x(w) |
 | `inverted_within(n)` | true when any monthly value from x(m-n+1) to x(m) is below 0 | at least n - 2 of the n months |
 | `rise_from_low(n)` | x(m) - min(x(m-n) … x(m)), in points | at least n - 2 of the n + 1 months, including x(m) |
-| `fed_action` | `tightening` if fed funds `change_6m` ≥ `regime.move`, `easing` if ≤ -`regime.move`, else `on_hold` | as `change_6m` |
+| `fed_action` | with k = `regime.window_months`: `tightening` if fed funds x(m) - x(m-k) ≥ `regime.move`, `easing` if ≤ -`regime.move`, else `on_hold` | x(m), x(m-k) |
 
 A transform whose "Needs" are not met returns no data.
 
@@ -471,7 +471,7 @@ For a given `as_of` date (the day of the jobs report for live monthly runs; the 
 
 Live monthly runs do steps 1 to 7 once per enabled variant (6.9; until Phase 2 that is primary only); only the primary variant raises alerts and gets a Claude note.
 
-The weekly check runs steps 1 to 4 on the latest data and stores a `weekly_check` verdict. It can raise alerts 3 to 5 and show "early warning: Recession rules 1 of 4 met" on the page, but it never changes `m1_state` (the classifier doc: a weekly check cannot change the phase on its own).
+The weekly check runs steps 1 to 4 on the latest data, with the same month rule (6.3.1), and stores a `weekly_check` verdict. Claims move it every week; the daily inputs move it once a month, and alert 5 reads daily data directly. It can raise alerts 3 to 5 and show "early warning: Recession rules 1 of 4 met" on the page, but it never changes `m1_state` (the classifier doc: a weekly check cannot change the phase on its own).
 
 ### 6.5 Persistence
 
@@ -483,7 +483,7 @@ State kept in `m1_state` after each monthly run:
 | Raw phase differs, and equals the existing candidate | Candidate count + 1; at 2, the candidate becomes the confirmed phase and alert 1 fires |
 | Raw phase differs from both | It becomes the new candidate with count 1 |
 | R1 (Sahm) met | Confirmed phase becomes Recession at once, candidate cleared, alerts 1 and 3 fire |
-| A monthly run is missed | Count does not advance; "2 runs in a row" means 2 consecutive calendar months with a run |
+| A monthly slot is missed (machine off, run failed all week) | The next `desk run m1` first catches up each missing slot in order, at its historical jobs-report date from `m1_run_calendar`, point-in-time, the same way the first-run seed does (6.5.1). Catch-up rows are `run_kind = monthly` with `catch_up = true` in `confidence`; they record alerts but do not deliver them or request notes. The current month then runs normally and fires alerts on any transition from the caught-up state. So every calendar month has a run and "2 runs in a row" always means 2 consecutive months |
 
 Months in phase counts from `confirmed_since`. The classifier doc's open question (should Late need 3 runs?) is a single config value, `confirm_runs`, which can become per-phase later without schema change.
 
@@ -515,7 +515,7 @@ A month can be computed more than once: the Monday rerun after a late FRED posti
 
 ### 6.6 Rate regime
 
-- **Fed action:** change in the monthly average fed funds rate over the last 6 months. Down 0.5 points or more is Easing; up 0.5 or more is Tightening; otherwise On hold.
+- **Fed action:** change in the monthly average fed funds rate over the last `regime.window_months` (6) months, the same `fed_action` transform L4 uses (6.3.1). Down 0.5 points or more is Easing; up 0.5 or more is Tightening; otherwise On hold.
 - **Market path proxy:** 2-year Treasury yield minus the fed funds rate, monthly average. Below -0.5 means the market prices cuts; above +0.5 means it prices hikes **(guess: the 2-year minus fed funds spread is a rough stand-in for 12-month expectations, and the same 0.5 threshold is not calibrated)**.
 - **Combination:** if the two point in opposite directions (one says Easing and the other Tightening, or Fed action On hold while the market path clearly signals a move), the market path wins, as the classifier doc says.
 - **Persistence:** the doc does not set one for the regime. Proposed: none, because the 6-month window already smooths it, but the alert for a regime change (alert 2) fires only on monthly runs **(guess)**.
@@ -584,6 +584,8 @@ The backtest is a later phase, but the design makes it cheap:
 | Backtest calendar | `m1_run_calendar` picks the first `PAYEMS` vintage holding the prior month, falls back to the first Friday only where no vintage exists, and the backtest's data for a month matches what a live run on that date would see |
 | Persistence | Table in 6.5 as cases, including the Sahm immediate exit, a missed month, and a provisional run that cannot complete a confirmation |
 | First run | On an empty `m1_state`, the first run seeds 24 months as `seed` rows with no alerts or notes, then writes the current month; the headline shows a confirmed phase on day one; a second run does not seed again |
+| Catch-up and fetch | A run after a skipped month first fills that month at its historical date, delivers no alerts for it, then runs the current month; every `m1` run calls the ingest before evaluating, and a Friday run whose fixture adds payrolls at 08:30 sees them |
+| Month rule | On a first-Friday `as_of`, daily inputs use the prior complete month and never the partial current one; a complete month with fewer than 10 values is no data |
 | Redo | Redoing the latest month twice gives the same official verdict and state as once; the candidate count advances at most once per month; an older month cannot be redone; the Monday rerun is skipped when Friday was complete and nothing new arrived; an alert reached again is not refired; an alert the redo no longer supports is retracted |
 | Regime | Fed-action cases, market-path override when they disagree |
 | Variants | With `shadow.enabled: false`, a run writes only the primary verdict and the page shows the placeholder line; with a fixture that enables it, one live run writes a primary and a shadow verdict; the swap uses the substitute series and rescaled thresholds; only primary raises alerts or requests a note; a phase disagreement shows on the page but fires nothing |
