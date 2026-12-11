@@ -63,6 +63,43 @@ The phases are tested in a fixed order (Recession, then Early, then Late) and th
 
 - None of the above thresholds met. Typically growth steady, PMI near or above 50, unemployment falling or flat, curve positive.
 
+## Thresholds
+
+Every number in the rules above, in one table. This table is what the rules config (`config/rules/m1_classifier.yaml`) must match; a test compares them key by key. Change a number here and in the config in the same pull request, and keep the prose above in step.
+
+| Key | Rule | Parameter | Value |
+| --- | --- | --- | --- |
+| `recession.needs` | Recession | Rules needed (of 4) | 2 |
+| `R1.level` | R1 | Sahm indicator at or above | 0.5 |
+| `R2.pct_above_low` | R2 | Claims above 52-week low, % | 20 |
+| `R3.level` | R3 | High-yield spread above, % | 6.0 |
+| `R3.change_3m` | R3 | High-yield widening over 3 months, points | 2.0 |
+| `R4.ism_level` | R4 | ISM PMI below | 45 |
+| `R4.indpro_yoy` | R4 | Industrial production year over year below, % | 0 |
+| `early.needs` | Early | Rules needed (of 4) | 3 |
+| `early.window_months` | Early | Months after a Recession it is eligible | 18 |
+| `E1.ism_change_3m` | E1 | ISM rise over 3 months, points | 3 |
+| `E1.ism_start_below` | E1 | ISM level at start of window below | 50 |
+| `E2.unrate_change_3m` | E2 | Unemployment 3-month change at or below | 0 |
+| `E3.curve_level` | E3 | 10y minus 3m above, points | 1.0 |
+| `E4.hy_change_3m` | E4 | High-yield 3-month change below, points | 0 |
+| `late.needs` | Late | Rules needed (of 5) | 3 |
+| `L1.unrate_from_low` | L1 | Unemployment within this of 12-month low, points | 0.3 |
+| `L2.core_pce_yoy` | L2 | Core PCE year over year above, % | 2.5 |
+| `L3.curve_level` | L3 | 10y minus 3m below, points | 0.25 |
+| `L3.inverted_months` | L3 | Inverted at any point in the past, months | 24 |
+| `L4.hikes_total` | L4 | Hikes in prior 18 months at least, points | 1.0 |
+| `L4.hikes_window_months` | L4 | Window for those hikes, months | 18 |
+| `L5.hy_change_3m` | L5 | High-yield rise over 3 months from 12-month low, points | 0.75 |
+| `regime.window_months` | Regime | Fed funds lookback, months | 6 |
+| `regime.move` | Regime | Fed funds move for Easing or Tightening, points | 0.5 |
+| `regime.market_path` | Regime | Market-priced move over 12 months, points | 0.5 |
+| `persistence.confirm_runs` | Persistence | Monthly runs to confirm a phase | 2 |
+| `alert4.inverted_months` | Alert 4 | Months inverted before an un-inversion alerts | 6 |
+| `alert5.hy_widening` | Alert 5 | High-yield widening within one month, points | 1.5 |
+
+Missing-data thresholds (`*.needs_with_missing`) are listed in the Missing data paragraph above and in the config; they are counts, not calibrated values.
+
 ## Rate regime rules
 
 The regime comes from what the Fed has done over 6 months, overridden by what the market expects when the two clearly disagree. Thresholds are **(guess)**.

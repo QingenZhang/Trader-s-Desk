@@ -108,7 +108,7 @@ Core tables. Types are DuckDB types. Every table also gets `ingested_at TIMESTAM
 
 Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, realtime_end)` for latest-value reads.
 
-**`derived_values`**: transforms computed from `observations` (year-over-year, 3-month change, distance from 12-month low and so on). Same three-date shape as `observations`, plus `transform` (VARCHAR) and `params` (JSON). Derived values are recomputed by the engine for each as-of date rather than revised in place, so `realtime_start` is the as-of date of the run that computed them. **(guess)** Storing these is a convenience for the dashboard; the engine could compute on the fly, and the backtest will.
+**Derived values are not stored.** Transforms (year-over-year, 3-month change, distance from a 12-month low and so on) are computed on the fly from `observations` by one transforms module that the classifier, the backtest and the dashboard all call. At about 30 series this takes milliseconds in DuckDB, it avoids a second copy that could drift from the raw data, and the dashboard's cache (4.1) means each result is computed once per ingest run. What a verdict actually used is still kept, in its `evidence` list.
 
 **`ingest_runs`**: one row per job execution.
 
@@ -183,7 +183,6 @@ All times US Eastern. Scheduled with cron on Troy's machine for now (build plan 
 | When | Job | Why then |
 | --- | --- | --- |
 | Daily 06:30 | `fred_nightly`, then data checks | FRED has the prior day's rates and spreads by then **(guess)**; also picks up any release from the day before |
-| Daily 06:45 | `m1` daily refresh (charts and derived values only, no verdict) | Keeps cards current |
 | Thursday 10:00 | `m1` weekly check | Initial claims publish Thursday 08:30 ET; checks claims, spreads and the curve for early warnings and alert rules 3 to 5 |
 | First Friday of the month, 10:00, and again the following Monday 06:45 | `m1` monthly run | The jobs report publishes 08:30 ET on most first Fridays. The Monday rerun catches anything FRED posted late. Only the first successful monthly run in a calendar month counts for persistence |
 | After ISM release (first business day, 10:00 ET) | Reminder on the dashboard to enter the PMI | ISM is manual (section 6.2) |
@@ -209,7 +208,7 @@ Run after each ingest; results go to `data_checks` and the top of the dashboard.
 
 One store-level function used by every dashboard card (the spec's "every number shows its history" principle):
 
-- **Input:** `series_key` (raw or derived), `as_of`, lookback (`10y`, `20y`, or `full`).
+- **Input:** `series_key` (raw, or raw plus a named transform computed on the fly), `as_of`, lookback (`10y`, `20y`, or `full`).
 - **Output:** the series up to `as_of` (point-in-time), latest value and its date, change over 1, 3 and 12 periods, percentile of the latest value within the lookback window, and min, median and max of the window.
 - **Percentile definition:** share of observations in the window at or below the latest value, 0 to 100. Computed on the series' native frequency. **(guess)** 20 years is the default lookback for M1, because 10 years would sit entirely inside the post-2008 low-rate period.
 
@@ -278,7 +277,7 @@ ISM publishes the manufacturing PMI on the first business day of each month in a
 
 ### 6.3 Rules configuration
 
-The classifier doc is the source of truth for thresholds; `config/rules/m1_classifier.yaml` is its machine copy. A test (section 8) fails if the two disagree on any number, so a change to one without the other cannot merge. Example shape:
+The classifier doc is the source of truth for thresholds; `config/rules/m1_classifier.yaml` is its machine copy. Every number lives in one place in the doc, its "Thresholds" table (one row per rule parameter, with a stable `rule.param` key such as `R3.level`). A test (section 8) reads that table and fails if it and the YAML disagree on any number or if either has a key the other lacks, so a change to one without the other cannot merge. Example shape:
 
 ```yaml
 version: 0.1
@@ -436,7 +435,7 @@ The backtest is a later phase, but the design makes it cheap:
 | Regime | Fed-action cases, market-path override when they disagree |
 | Variants | One live run writes a primary and a shadow verdict; the swap uses the substitute series and rescaled thresholds; only primary raises alerts or requests a note; a phase disagreement shows on the page but fires nothing |
 | Alerts | Each rule fires once on its transition, not while the condition holds, and re-arms as specified; backtest runs never deliver |
-| Config parity | The YAML thresholds match the numbers in `docs/macro-cycle-classifier.md` (parsed from the doc's rule lines) |
+| Config parity | Every row of the Thresholds table in `docs/macro-cycle-classifier.md` matches the YAML value with the same key, and neither side has extra keys; the prose rule lines are not parsed |
 | Golden months | Five or six historical months with known inputs (for example a month inside 2008 and one in mid-2019) produce the expected raw phase; inputs are stored as fixtures so the test needs no network **(guess: which months; chosen when implementing)** |
 | Claude note | The call is mocked in tests; one test checks a note mentioning a rule not in the evidence is rejected; a failed call leaves `note` null and the run succeeds |
 | Dashboard | A smoke test renders the page against a fixture database without errors |
@@ -461,7 +460,7 @@ Checked on 2026-12-10. **Troy approved the substitutes below on 2026-12-10**, an
 - [x] Backtest substitutes in section 9: approved by Troy (2026-12-10). The backtest runs from 1970 with rescaled thresholds and reports results with and without the ISM rules.
 - [ ] **(open)** Alert channel: dashboard banner only for now, or email (simplest to add next)? Needed before alerts leave the dashboard.
 - [ ] **(open)** Rate regime: is "2-year minus fed funds beyond ±0.5" an acceptable market-path proxy, given it is uncalibrated?
-- [ ] **(open)** Should the dashboard store derived values (4.3) or compute them on each page load? Storing is simpler to show; computing avoids a second copy.
+- [x] Derived values: computed on the fly, not stored (4.3), per the 2026-12-11 review.
 - [ ] Carried from the classifier doc and still open: persistence for Late (2 or 3 runs), quantitative tightening and the regime, a single recession-probability number, valuation as a rule input.
 
 ## 11. Guesses in this design
