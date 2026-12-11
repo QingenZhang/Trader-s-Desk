@@ -327,7 +327,7 @@ variants:               # section 6.9
 
 ### 6.4 Classifier run
 
-For a given `as_of` date (today for live runs, any past date for the backtest):
+For a given `as_of` date (the day of the jobs report for live monthly runs; the historical jobs-report dates in 7 for the backtest):
 
 1. **Assemble inputs.** For each input, read the point-in-time series as of `as_of`. Daily and weekly series are turned into monthly values by averaging over the calendar month **(guess: average rather than month-end, to reduce noise)**. The "current month" for monthly data is the latest month published by `as_of`, which is usually the prior month.
 2. **Compute transforms** listed in the rules file (year-over-year, 3-month change, distance from 12-month or 52-week low, "inverted at any point in the past 24 months").
@@ -408,7 +408,9 @@ Troy decided the live classifier keeps the original inputs (high-yield spread, I
 
 The backtest is a later phase, but the design makes it cheap:
 
-- The classifier is a pure function of `(as_of, store, rules config)`, so the backtest is a loop over month-ends calling the same code with `run_kind = backtest`, writing to `verdicts` and a separate `m1_state_backtest`. The backtest runs the shadow variant (6.9) for its full history and the primary variant only where its inputs exist.
+- The classifier is a pure function of `(as_of, store, rules config)`, so the backtest is a loop over historical run dates calling the same code with `run_kind = backtest`, writing to `verdicts` and a separate `m1_state_backtest`. The backtest runs the shadow variant (6.9) for its full history and the primary variant only where its inputs exist.
+- **Run dates match live.** Live monthly runs happen on jobs-report day, when one more month of labor data is known than at the month-end before it. So the backtest's `as_of` dates are the historical jobs-report dates, not month-ends: for each month, the first `PAYEMS` vintage date that contains the prior month's payrolls. This list comes from `series/vintagedates` for `PAYEMS` and is stored as `m1_run_calendar` (`month`, `as_of`, `source` = `payems_vintage` or `fallback`). **(guess)** Where ALFRED has no payrolls vintages for early years, the fallback is the first Friday of the month, flagged in the results.
+- **Weekly checks** in the backtest run on each Thursday between those dates, so alerts 3 to 5 are counted the way they would have fired live.
 - `alfred_backfill` loads vintages for every classifier input. **(guess)** ALFRED vintage coverage for many series starts in the 1990s or later; for earlier months, the backtest uses the first-release value where ALFRED has it and the current value otherwise, and flags those months as "revised data" in the results.
 - The backtest's pass bar and train/test split come from the classifier doc and are not restated here.
 
@@ -421,6 +423,7 @@ The backtest is a later phase, but the design makes it cheap:
 | Transforms | Each transform against hand-computed values on short synthetic series (year-over-year, 3-month change, distance from 52-week low, "inverted within 24 months") |
 | Rules | One test per rule at, just above and just below its threshold; `no data` handling; `any`/`all` composition |
 | Phase selection | Order (Recession wins over Late when both qualify), Early only within 18 months of a Recession, Mid default |
+| Backtest calendar | `m1_run_calendar` picks the first `PAYEMS` vintage holding the prior month, falls back to the first Friday only where no vintage exists, and the backtest's data for a month matches what a live run on that date would see |
 | Persistence | Table in 6.5 as cases, including the Sahm immediate exit and a missed month |
 | Regime | Fed-action cases, market-path override when they disagree |
 | Variants | One live run writes a primary and a shadow verdict; the swap uses the substitute series and rescaled thresholds; only primary raises alerts or requests a note; a phase disagreement shows on the page but fires nothing |
@@ -455,4 +458,4 @@ Checked on 2026-12-10. **Troy approved the substitutes below on 2026-12-10**, an
 
 ## 11. Guesses in this design
 
-FRED's morning availability time; the 60-second writer retry being enough; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s; golden test months; time for Troy to enter 12 months of PMI.
+FRED's morning availability time; the 60-second writer retry being enough; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s, including payrolls vintages for the run calendar; golden test months; time for Troy to enter 12 months of PMI.
