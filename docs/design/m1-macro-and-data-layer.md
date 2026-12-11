@@ -12,7 +12,8 @@ Related docs: [spec](../spec.md), [classifier rules](../macro-cycle-classifier.m
 - **M1 pulls about 30 FRED series nightly** plus one manually entered series (ISM manufacturing PMI). The classifier runs from a YAML rules file that mirrors the classifier doc exactly, so a threshold change is a config change, reviewed in a PR.
 - **Persistence and alerts are a small state machine** stored in the database: a candidate phase must hold for 2 monthly runs to be confirmed, Sahm triggers Recession at once, and the five alert rules fire only on transitions.
 - **Claude writes one short paragraph per monthly run** explaining what changed (Claude API, as Troy decided). The verdict itself is always rule-based; the paragraph never changes it.
-- **Two findings change the classifier doc** (section 9): FRED now keeps only 3 years of the ICE BofA high-yield spread, and ISM PMI history is not freely downloadable. Both break the 1970-onward backtest as written, and both have proposed substitutes for the backtest only.
+- **Two findings change the classifier doc** (section 9): FRED now keeps only 3 years of the ICE BofA high-yield spread, and ISM PMI history is not freely downloadable. Both break the 1970-onward backtest as written, and both have substitutes.
+- **Two classifier variants run side by side** (section 6.9): the *primary* variant uses the live inputs and drives the headline; the *shadow* variant swaps in the substitutes and is the one the backtest validates. Every monthly run writes both, and the dashboard flags when they disagree, so the untested live thresholds are always checked against a backtested twin.
 
 ## 2. Scope
 
@@ -51,7 +52,12 @@ data/                      # git-ignored: desk.duckdb, raw/ landing files, logs/
 
 ### 4.1 Storage
 
-- **DuckDB file** `data/desk.duckdb` holds every table below. One writer at a time: jobs run sequentially under one scheduler, and the dashboard opens the file read-only. **(guess)** DuckDB's single-writer rule will not bite at this scale; if the dashboard ever needs to write (for example the ISM entry box), it writes through a short-lived read-write connection while no job is running, guarded by a lock file.
+- **DuckDB file** `data/desk.duckdb` holds every table below. DuckDB allows either one process with a read-write connection or several processes with read-only connections, but not both at the same time. A dashboard that keeps a read-only connection open would therefore block every scheduled job from writing. The rules that follow from this:
+  - **No long-lived connections.** Every process, the dashboard included, opens a connection for one unit of work and closes it. One helper in `store/` (`with store.read():` / `with store.write():`) is the only way to get a connection.
+  - **Dashboard reads are short and cached.** Each page load opens a read-only connection, runs its queries, closes it, and caches the results in Streamlit (`st.cache_data`) keyed by the latest `ingest_run_id`, so most page views never touch the file.
+  - **Writers wait briefly.** `store.write()` takes a lock file (`data/desk.lock`) and retries the open for up to 60 seconds if a reader holds the file, then fails the job with a clear message. Jobs already run one after another from `desk nightly`, so writers never compete with each other.
+  - **Dashboard writes** (the ISM entry box) go through the same `store.write()` helper, so they wait for a running job instead of colliding with it.
+  - If contention ever shows up in practice, the fallback is for jobs to write to `desk.duckdb` and copy it to `desk_read.duckdb` at the end of each run, with the dashboard reading only the copy.
 - **Raw landing files**: each fetch also saves the raw API response under `data/raw/<source>/<yyyy-mm-dd>/` (JSON or CSV, gzip). That makes a bad parse fixable without refetching, and keeps an audit trail. Old raw files can be pruned after 90 days **(guess)**.
 - **Parquet** is used only for large bulk sources later (EDGAR company facts, daily prices for 500 names), queried by DuckDB in place. M1 needs none.
 
@@ -67,7 +73,7 @@ Every stored value carries three dates, so any past run can be replayed with onl
 
 - A revision does not overwrite anything. The old row gets its `realtime_end` closed, and a new row starts.
 - "Latest" queries use `realtime_end = '9999-12-31'`. "As of date D" queries use `realtime_start <= D AND realtime_end >= D`. Both live in one helper in `store/` so no engine writes this SQL by hand.
-- For the live nightly pull, `realtime_start` is the date FRED reports for the observation (FRED's `realtime_start` field). For ALFRED backfills, it is the vintage date.
+- `realtime_start` always comes from FRED's vintage dates, for the nightly pull and the backfill alike. A plain `series/observations` call does not give release dates: with no real-time parameters FRED treats the request as "as of today" and stamps every value with today's date. So every FRED job asks for vintages explicitly (4.4), and `realtime_start` is the vintage date on which FRED first showed that value. For most series this is the official release day; where FRED posted late, it is the posting day, which is the conservative choice for point-in-time replay.
 - Manually entered values (ISM) use the official release date as `realtime_start`, not the entry date, and record the entry date separately.
 
 ### 4.3 Schemas
@@ -102,7 +108,7 @@ Core tables. Types are DuckDB types. Every table also gets `ingested_at TIMESTAM
 
 Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, realtime_end)` for latest-value reads.
 
-**`derived_values`**: transforms computed from `observations` (year-over-year, 3-month change, distance from 12-month low and so on). Same three-date shape as `observations`, plus `transform` (VARCHAR) and `params` (JSON). Derived values are recomputed by the engine for each as-of date rather than revised in place, so `realtime_start` is the as-of date of the run that computed them. **(guess)** Storing these is a convenience for the dashboard; the engine could compute on the fly, and the backtest will.
+**Derived values are not stored.** Transforms (year-over-year, 3-month change, distance from a 12-month low and so on) are computed on the fly from `observations` by one transforms module that the classifier, the backtest and the dashboard all call. At about 30 series this takes milliseconds in DuckDB, it avoids a second copy that could drift from the raw data, and the dashboard's cache (4.1) means each result is computed once per ingest run. What a verdict actually used is still kept, in its `evidence` list.
 
 **`ingest_runs`**: one row per job execution.
 
@@ -125,15 +131,17 @@ Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, rea
 | `module` | VARCHAR | `m1` |
 | `as_of` | DATE | Data cut-off the run used |
 | `run_kind` | VARCHAR | `monthly`, `weekly_check`, `backtest` |
+| `variant` | VARCHAR | `primary` (live inputs) or `shadow` (substitute inputs), section 6.9; null for modules without variants |
 | `headline` | VARCHAR | "Late cycle, On hold" |
 | `label` | JSON | Machine-readable: `{"phase":"late","regime":"on_hold"}` |
-| `confidence` | JSON | `{"rules_met":4,"rules_total":5,"months_in_phase":7}` |
+| `confidence` | JSON | `{"rules_met":4,"rules_total":5,"rules_no_data":0,"months_in_phase":7}` |
+| `provisional` | BOOLEAN | True when any rule lacked data and that could have changed the raw phase (6.4) |
 | `evidence` | JSON | List of `{rule_id, met, value, threshold, series_key, obs_date}` |
 | `note` | VARCHAR | Claude-written paragraph; null if the call failed |
 | `config_hash` | VARCHAR | Hash of the rules YAML used, so old verdicts stay explainable after a threshold change |
 | `created_at` | TIMESTAMP | |
 
-**`m1_state`**: the classifier's persistence state, one row per monthly run (section 6.5): `as_of`, `raw_phase`, `candidate_phase`, `candidate_count`, `confirmed_phase`, `confirmed_since`, `regime`, `regime_since`, `run_kind`.
+**`m1_state`**: the classifier's persistence state, one row per monthly run and variant (section 6.5): `as_of`, `variant`, `raw_phase`, `candidate_phase`, `candidate_count`, `confirmed_phase`, `confirmed_since`, `regime`, `regime_since`, `run_kind`.
 
 **`alerts`**: `alert_id`, `rule_id`, `fired_at`, `as_of`, `before` (JSON), `after` (JSON), `message`, `m5_impact` (text), `delivered_via`, `delivered_at`, `acknowledged_at`.
 
@@ -147,10 +155,11 @@ Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, rea
 
 Every job follows the same contract, so adding a source means writing one fetch-and-parse module:
 
-1. **Plan**: read the series catalog and the last stored `realtime_start` per series; request only what is new (FRED's `observation_start` set a few periods back to catch revisions **(guess: 24 months back for monthly series, 13 weeks for weekly, 10 days for daily)**).
+1. **Plan**: read the series catalog and the last stored vintage date per series, then ask FRED's `series/vintagedates` endpoint for any vintage dates after it. A series with no new vintage is skipped, which also removes the need for guessed revision lookback windows.
 2. **Fetch**: HTTP with a timeout, 3 retries with exponential backoff, and a client-side rate limiter. FRED allows 120 requests per minute per key ([rate-limit profile](https://apis.io/rate-limits/fred/fred-rate-limits/), not confirmed on a FRED-published page); the limiter is set to 60 per minute to leave headroom.
 3. **Land**: write the raw response to `data/raw/`.
-4. **Parse and upsert**: turn the response into `observations` rows; close `realtime_end` on any value that changed. The upsert is idempotent: running the same job twice adds nothing.
+   For FRED this means `series/observations` with `vintage_dates` set to the new vintage dates (up to 2,000 per JSON request) and `output_type=2`, so each value arrives tagged with the vintage it belongs to. The nightly pull and `alfred_backfill` are the same code with a different date range, so there is one ingest path.
+4. **Parse and upsert**: turn each vintage into `observations` rows, oldest vintage first. A value that is new or differs from the current row opens a row with `realtime_start` = that vintage date and closes the previous row's `realtime_end` at the day before. The upsert is idempotent: running the same job twice adds nothing.
 5. **Check**: run the data checks (4.7) for the touched series.
 6. **Record**: write the `ingest_runs` row. A failure on one series marks the run `partial` and carries on with the others.
 
@@ -160,9 +169,9 @@ Secrets: the FRED API key and the Anthropic credentials come from environment va
 
 | Job | Source | What it does |
 | --- | --- | --- |
-| `fred_nightly` | FRED API `series/observations` | Pulls new and revised observations for every catalog series |
+| `fred_nightly` | FRED API `series/vintagedates`, then `series/observations` with `vintage_dates` | Pulls every new vintage (new and revised observations) for every catalog series, with real release dates |
 | `fred_metadata` | FRED API `series` | Refreshes titles, units, last-updated dates weekly; flags discontinued series |
-| `alfred_backfill` | FRED API with `realtime_start`/`realtime_end` or `vintage_dates`, `output_type=2` | One-off (and rerunnable) load of full vintage history for the backtest. Up to 2,000 vintage dates per JSON request ([FRED docs](https://fred.stlouisfed.org/docs/api/fred/series_observations.html)) |
+| `alfred_backfill` | Same calls as `fred_nightly`, over all vintage dates since the series began | One-off (and rerunnable) load of full vintage history for the backtest and for the first live load. Up to 2,000 vintage dates per JSON request ([FRED docs](https://fred.stlouisfed.org/docs/api/fred/series_observations.html)) |
 | `manual_ism` | Dashboard form or `desk enter ism 2026-11 48.2 --released 2026-12-01` | Records ISM manufacturing PMI (section 6.2) |
 | `universe_weekly` | SEC `company_tickers.json` plus the member list source | Phase 0 shared table; source choice deferred to the M3 design |
 | `edgar_nightly` | SEC `companyfacts.zip` | Phase 0 shared table; detailed in the M7 design |
@@ -174,7 +183,6 @@ All times US Eastern. Scheduled with cron on Troy's machine for now (build plan 
 | When | Job | Why then |
 | --- | --- | --- |
 | Daily 06:30 | `fred_nightly`, then data checks | FRED has the prior day's rates and spreads by then **(guess)**; also picks up any release from the day before |
-| Daily 06:45 | `m1` daily refresh (charts and derived values only, no verdict) | Keeps cards current |
 | Thursday 10:00 | `m1` weekly check | Initial claims publish Thursday 08:30 ET; checks claims, spreads and the curve for early warnings and alert rules 3 to 5 |
 | First Friday of the month, 10:00, and again the following Monday 06:45 | `m1` monthly run | The jobs report publishes 08:30 ET on most first Fridays. The Monday rerun catches anything FRED posted late. Only the first successful monthly run in a calendar month counts for persistence |
 | After ISM release (first business day, 10:00 ET) | Reminder on the dashboard to enter the PMI | ISM is manual (section 6.2) |
@@ -193,14 +201,14 @@ Run after each ingest; results go to `data_checks` and the top of the dashboard.
 | Gaps | A missing period inside the history of a monthly or weekly series | warn |
 | Jumps | Change larger than 6 standard deviations of the series' own changes **(guess)** | warn |
 | Discontinued | FRED metadata says the series ended, or its notes mention discontinuation | fail |
-| Rule input missing | Any classifier input has no value for the as-of month | fail: the monthly run still writes a verdict, but marks the affected rules "no data" and shows it |
+| Rule input missing | Any classifier input has no value for the as-of month | fail: the monthly run still writes a verdict, marks the affected rules "no data", applies the missing-data thresholds (6.4) and marks the verdict provisional when it matters |
 | History truncation | Earliest available `obs_date` is later than the catalog's `history_start` | warn (this is how the ICE BofA change in section 9 would have been caught) |
 
 ### 4.8 History and percentile helper
 
 One store-level function used by every dashboard card (the spec's "every number shows its history" principle):
 
-- **Input:** `series_key` (raw or derived), `as_of`, lookback (`10y`, `20y`, or `full`).
+- **Input:** `series_key` (raw, or raw plus a named transform computed on the fly), `as_of`, lookback (`10y`, `20y`, or `full`).
 - **Output:** the series up to `as_of` (point-in-time), latest value and its date, change over 1, 3 and 12 periods, percentile of the latest value within the lookback window, and min, median and max of the window.
 - **Percentile definition:** share of observations in the window at or below the latest value, 0 to 100. Computed on the series' native frequency. **(guess)** 20 years is the default lookback for M1, because 10 years would sit entirely inside the post-2008 low-rate period.
 
@@ -236,7 +244,7 @@ The classifier's nine inputs first, then the dashboard-only series the spec list
 | `fed_funds` | Effective fed funds rate | `DFF` (daily), `FEDFUNDS` (monthly) | d, m | L4, regime | |
 | `ust_2y` | 2-year Treasury yield | `DGS2` | d | Regime (market path proxy) | Build plan picked "2-year minus fed funds" as the proxy |
 
-**Backtest substitutes** (approved for the Phase 2 backtest only; the live classifier keeps the inputs above, section 9)
+**Substitute inputs** (approved for the backtest; also used live by the shadow variant, section 6.9. The primary variant keeps the inputs above)
 
 | Key | Indicator | Source ID | Replaces | Notes |
 | --- | --- | --- | --- | --- |
@@ -256,7 +264,7 @@ The classifier's nine inputs first, then the dashboard-only series the spec list
 | Other | Dollar index (`DTWEXBGS`), WTI oil (`DCOILWTICO`), corporate profits (`CP`) |
 | Reference | NBER recession indicator (`USREC`) for chart shading and the backtest |
 
-About 30 series in total, so the nightly pull is about 30 requests, well under the rate limit.
+About 30 series in total, so the nightly pull is about 30 vintage-date requests plus one observations request for each series that has a new vintage, well under the rate limit.
 
 ### 6.2 ISM PMI manual entry
 
@@ -264,12 +272,12 @@ ISM publishes the manufacturing PMI on the first business day of each month in a
 
 - The dashboard shows an "Enter ISM PMI" box from the release day until a value is entered, with the month pre-filled. CLI entry is the alternative.
 - Validation: value between 25 and 75, month not already entered (a correction replaces it and keeps the old row closed, as with any revision).
-- Until a month's PMI is entered, rules R4 and E1 show "no data" and count as not met; the verdict says which rules lacked data.
+- Until a month's PMI is entered, rules R4 and E1 show "no data" and the thresholds in 6.4 apply, so the verdict is provisional where it matters. When the value is entered (with its official release date as `realtime_start`, so it was legitimately known on the run date), the monthly run for that month is redone and replaces the provisional verdict.
 - **Initial history:** the live rules need at least 4 months (E1 looks back 3 months). Troy types in the last 12 months once from ISM's monthly reports **(guess: about 10 minutes)**.
 
 ### 6.3 Rules configuration
 
-The classifier doc is the source of truth for thresholds; `config/rules/m1_classifier.yaml` is its machine copy. A test (section 8) fails if the two disagree on any number, so a change to one without the other cannot merge. Example shape:
+The classifier doc is the source of truth for thresholds; `config/rules/m1_classifier.yaml` is its machine copy. Every number lives in one place in the doc, its "Thresholds" table (one row per rule parameter, with a stable `rule.param` key such as `R3.level`). A test (section 8) reads that table and fails if it and the YAML disagree on any number or if either has a key the other lacks, so a change to one without the other cannot merge. Example shape:
 
 ```yaml
 version: 0.1
@@ -277,6 +285,7 @@ phases:
   recession:
     order: 1
     needs: 2            # of 4
+    needs_with_missing: {1: 2, 2: unknown}   # rules without data -> needs; section 6.4
     rules:
       R1: {series: sahm, test: level_gte, value: 0.5, immediate: true}
       R2: {series: claims_4wk, test: pct_above_low, window: 52w, value: 20}
@@ -289,6 +298,7 @@ phases:
   early:
     order: 2
     needs: 3            # of 4
+    needs_with_missing: {1: 2, 2: unknown}
     only_within_months_after: {phase: recession, months: 18}
     rules:
       E1: {all:
@@ -298,6 +308,7 @@ phases:
   late:
     order: 3
     needs: 3            # of 5
+    needs_with_missing: {1: 3, 2: 2, 3: unknown}
     rules: {}           # L1 to L5 ...
   mid: {order: 4, default: true}
 persistence: {confirm_runs: 2, immediate_exits: [R1]}
@@ -305,6 +316,13 @@ regime:
   window: 6m
   move_threshold: 0.5
   market_path: {proxy: ust_2y_minus_fed_funds, threshold: 0.5}
+variants:               # section 6.9
+  primary: {}           # live inputs, thresholds as in the classifier doc
+  shadow:
+    swap:
+      hy_oas: {series: baa_10y, thresholds: rescaled}      # R3, E4, L5
+      ism_mfg: {series: cfnai, thresholds: rescaled}       # R4, E1
+      curve_10y3m: {series: curve_gs10_tb3ms, before: 1982-01-01}
 ```
 
 - Rule tests are a small fixed vocabulary (`level_gt`, `level_gte`, `level_lt`, `change_gte`, `change_lte`, `yoy_lt`, `yoy_gt`, `pct_above_low`, `within_of_low`, `inverted_within`), plus `any` and `all`. Adding a test type is a code change; changing a number is a config change.
@@ -312,16 +330,22 @@ regime:
 
 ### 6.4 Classifier run
 
-For a given `as_of` date (today for live runs, any past date for the backtest):
+For a given `as_of` date (the day of the jobs report for live monthly runs; the historical jobs-report dates in 7 for the backtest):
 
 1. **Assemble inputs.** For each input, read the point-in-time series as of `as_of`. Daily and weekly series are turned into monthly values by averaging over the calendar month **(guess: average rather than month-end, to reduce noise)**. The "current month" for monthly data is the latest month published by `as_of`, which is usually the prior month.
 2. **Compute transforms** listed in the rules file (year-over-year, 3-month change, distance from 12-month or 52-week low, "inverted at any point in the past 24 months").
 3. **Evaluate rules.** Each rule returns met, not met, or no data, with its value and threshold.
-4. **Pick the raw phase.** Test phases in order Recession, Early, Late; the first whose count of met rules reaches its `needs` wins; otherwise Mid. Early is only eligible within 18 months after the last confirmed Recession, taken from `m1_state`.
+4. **Pick the raw phase.** Test phases in order Recession, Early, Late; the first whose count of met rules reaches its threshold wins; otherwise Mid. A rule whose input has no value for the month is "no data", never "not met":
+   - The threshold comes from `needs` when every rule of the phase has data, and from `needs_with_missing` (keyed by the number of rules without data) otherwise. Recession and Early drop from "2 of 4" and "3 of 4" to "2 of 3"; Late drops from "3 of 5" to "3 of 4", then "2 of 3".
+   - When the table says `unknown` (too few rules left to judge), the phase can be neither confirmed nor ruled out. Testing continues down the order, and the verdict is provisional.
+   - The verdict is also **provisional** when a phase earlier in the order fell short only because of missing rules, that is, when the missing rules, had they been met, would have reached the full `needs`. Otherwise the missing data could not have changed the answer, and the verdict is not provisional.
+   - The same thresholds define the backtest run "without the ISM rules" (R4 and E1 treated as no data), so that run needs no separate rules. Early is only eligible within 18 months after the last confirmed Recession, taken from `m1_state`.
 5. **Compute the regime** (6.6).
-6. **Apply persistence** (6.5) to get the confirmed phase.
+6. **Apply persistence** (6.5) to get the confirmed phase. A provisional run can start or extend a candidate but cannot complete a confirmation; the candidate waits for a run with full data. The Sahm exit (R1) is unaffected, since R1 needs only its own input.
 7. **Write** the verdict record and the `m1_state` row; evaluate alert rules (6.7); request the Claude note (5).
 8. **Confidence** is reported as "rules met of rules in the confirmed phase", plus months in the confirmed phase. For Mid, which has no rules, confidence shows how far the nearest other phase is from its threshold, for example "Mid; Late 2 of 5, needs 3" **(guess: this reads better than a blank)**.
+
+Live monthly runs do steps 1 to 7 once per variant (6.9); only the primary variant raises alerts and gets a Claude note.
 
 The weekly check runs steps 1 to 4 on the latest data and stores a `weekly_check` verdict. It can raise alerts 3 to 5 and show "early warning: Recession rules 1 of 4 met" on the page, but it never changes `m1_state` (the classifier doc: a weekly check cannot change the phase on its own).
 
@@ -368,19 +392,32 @@ The classifier doc's five events are the only alerts. Each fires on a transition
 Order follows the classifier doc's headline description. Built with Streamlit and Plotly.
 
 1. **Status strip:** data freshness ("FRED updated 06:31 today"), any open data-check warnings, any unacknowledged alert banner, and the ISM entry reminder when due.
-2. **Headline:** large type, for example "Late cycle · On hold", with "4 of 5 rules · 7 months in phase" beneath, and the Claude note under that.
+2. **Headline:** large type, for example "Late cycle · On hold", with "4 of 5 rules · 7 months in phase" beneath, and the Claude note under that. A provisional verdict carries an amber "Provisional: ISM PMI not entered" tag naming the missing inputs. Beside it, one line for the shadow variant: "Backtested version agrees" in grey, or "Backtested version says Mid" in amber when the two differ (6.9).
 3. **Rule checklist:** one row per rule of the confirmed phase and of the nearest competing phase: rule text, current value, threshold, met (green) or not (grey), or no data (amber). A toggle shows all 13 rules.
 4. **Phase history strip:** a horizontal band of confirmed phases by month since the start of stored history, with NBER recessions shaded. Before the backtest exists, the strip starts at the first live run.
 5. **Indicator cards:** one per series in 6.1, grouped as in the spec (growth, labor, inflation, rates, liquidity and credit, other). Each card shows the latest value and date, change, 20-year percentile, and a 5-year sparkline; clicking opens the full chart with NBER shading and the rule threshold drawn as a line where one applies.
 6. **Weekly early-warning box:** the latest weekly check's Recession rule count and anything that moved since the monthly run.
 
-The page reads only from the store, so it loads instantly and shows the last good state when a job fails. M2's half (Fear & Greed placeholder, valuation) sits below it in the Phase 1 build.
+The page reads only from the store, through short cached connections (4.1), so it loads instantly and shows the last good state when a job fails. M2's half (Fear & Greed placeholder, valuation) sits below it in the Phase 1 build.
+
+### 6.9 Primary and shadow variants
+
+Troy decided the live classifier keeps the original inputs (high-yield spread, ISM PMI) while the 1970 backtest uses substitutes. That leaves the live thresholds untested, because the backtest validates a different set of inputs. The bridge is to run both, always:
+
+- **Primary** uses the inputs in the classifier doc and drives the headline, persistence, alerts and the Claude note. Nothing about Troy's decision changes.
+- **Shadow** is the same rules file with the substitute inputs swapped in (`variants.shadow.swap` in 6.3) and their rescaled thresholds. It is exactly the classifier the Phase 2 backtest validates, so it carries a track record back to 1970.
+- Each live monthly run writes one verdict and one `m1_state` row per variant. Shadow persistence is tracked separately, so its confirmed phase is a true replay of the backtested logic.
+- **Disagreement:** when the confirmed phases differ, the dashboard shows the amber line in 6.8 and the verdict evidence lists which swapped rules differ. A disagreement never fires an alert; it is a prompt to look, not a signal.
+- **Calibrating the primary thresholds:** the overlap months, when both inputs exist (FRED's 3 years of high-yield history plus everything the desk stores from now on, and every ISM month Troy enters), are compared rule by rule in the backtest report. If the high-yield or ISM rules disagree with their substitutes more than about one month in five **(guess)**, the primary thresholds get revisited in a PR.
+- **Exit:** if the overlap shows the substitutes are as good, switching the headline to the shadow variant is one config line. That is Troy's call, not automatic.
 
 ## 7. Phase 2 backtest hooks
 
 The backtest is a later phase, but the design makes it cheap:
 
-- The classifier is a pure function of `(as_of, store, rules config)`, so the backtest is a loop over month-ends calling the same code with `run_kind = backtest`, writing to `verdicts` and a separate `m1_state_backtest`.
+- The classifier is a pure function of `(as_of, store, rules config)`, so the backtest is a loop over historical run dates calling the same code with `run_kind = backtest`, writing to `verdicts` and a separate `m1_state_backtest`. The backtest runs the shadow variant (6.9) for its full history and the primary variant only where its inputs exist.
+- **Run dates match live.** Live monthly runs happen on jobs-report day, when one more month of labor data is known than at the month-end before it. So the backtest's `as_of` dates are the historical jobs-report dates, not month-ends: for each month, the first `PAYEMS` vintage date that contains the prior month's payrolls. This list comes from `series/vintagedates` for `PAYEMS` and is stored as `m1_run_calendar` (`month`, `as_of`, `source` = `payems_vintage` or `fallback`). **(guess)** Where ALFRED has no payrolls vintages for early years, the fallback is the first Friday of the month, flagged in the results.
+- **Weekly checks** in the backtest run on each Thursday between those dates, so alerts 3 to 5 are counted the way they would have fired live.
 - `alfred_backfill` loads vintages for every classifier input. **(guess)** ALFRED vintage coverage for many series starts in the 1990s or later; for earlier months, the backtest uses the first-release value where ALFRED has it and the current value otherwise, and flags those months as "revised data" in the results.
 - The backtest's pass bar and train/test split come from the classifier doc and are not restated here.
 
@@ -388,15 +425,17 @@ The backtest is a later phase, but the design makes it cheap:
 
 | Layer | Tests |
 | --- | --- |
-| Point-in-time store | Revision handling (a changed value closes the old row and opens a new one), idempotent reruns, "as of" queries return the value known on that date and not a later revision |
-| Ingestion | Parsing of recorded FRED responses (fixtures saved from real calls, including `.` missing values and revisions); retry and rate limiter behavior with a fake clock; partial failure marks the run `partial` and keeps other series |
+| Point-in-time store | A job can write while the dashboard process has served a page (no connection left open); the writer waits and then fails cleanly if a reader holds the file; revision handling (a changed value closes the old row and opens a new one), idempotent reruns, "as of" queries return the value known on that date and not a later revision |
+| Ingestion | Vintage handling: a recorded response with two vintages of the same month produces two rows with the right `realtime_start` dates, and a value is never stamped with the fetch date; parsing of recorded FRED responses (fixtures saved from real calls, including `.` missing values and revisions); retry and rate limiter behavior with a fake clock; partial failure marks the run `partial` and keeps other series |
 | Transforms | Each transform against hand-computed values on short synthetic series (year-over-year, 3-month change, distance from 52-week low, "inverted within 24 months") |
 | Rules | One test per rule at, just above and just below its threshold; `no data` handling; `any`/`all` composition |
-| Phase selection | Order (Recession wins over Late when both qualify), Early only within 18 months of a Recession, Mid default |
-| Persistence | Table in 6.5 as cases, including the Sahm immediate exit and a missed month |
+| Phase selection | Order (Recession wins over Late when both qualify), Early only within 18 months of a Recession, Mid default; each `needs_with_missing` entry, `unknown` falling through as provisional, and a missing rule that could not have changed the answer leaving the verdict non-provisional |
+| Backtest calendar | `m1_run_calendar` picks the first `PAYEMS` vintage holding the prior month, falls back to the first Friday only where no vintage exists, and the backtest's data for a month matches what a live run on that date would see |
+| Persistence | Table in 6.5 as cases, including the Sahm immediate exit, a missed month, and a provisional run that cannot complete a confirmation |
 | Regime | Fed-action cases, market-path override when they disagree |
+| Variants | One live run writes a primary and a shadow verdict; the swap uses the substitute series and rescaled thresholds; only primary raises alerts or requests a note; a phase disagreement shows on the page but fires nothing |
 | Alerts | Each rule fires once on its transition, not while the condition holds, and re-arms as specified; backtest runs never deliver |
-| Config parity | The YAML thresholds match the numbers in `docs/macro-cycle-classifier.md` (parsed from the doc's rule lines) |
+| Config parity | Every row of the Thresholds table in `docs/macro-cycle-classifier.md` matches the YAML value with the same key, and neither side has extra keys; the prose rule lines are not parsed |
 | Golden months | Five or six historical months with known inputs (for example a month inside 2008 and one in mid-2019) produce the expected raw phase; inputs are stored as fixtures so the test needs no network **(guess: which months; chosen when implementing)** |
 | Claude note | The call is mocked in tests; one test checks a note mentioning a rule not in the evidence is rejected; a failed call leaves `note` null and the run succeeds |
 | Dashboard | A smoke test renders the page against a fixture database without errors |
@@ -413,6 +452,7 @@ Checked on 2026-12-10. **Troy approved the substitutes below on 2026-12-10**, an
    **Proposal:** keep the high-yield spread for live use, and store the Moody's Baa minus 10-year spread (`BAA10Y`, and `BAA` minus `GS10` before it) for the backtest with thresholds rescaled to that series' own history. The desk also starts accumulating its own high-yield history from now on, since stored observations are never deleted.
 2. **ISM PMI history.** ISM data left FRED in 2016 and is not freely downloadable in bulk **(guess on the bulk part)**. Live use works through manual entry (6.2), but the backtest needs 50 years of it for R4 and E1.
    **Proposal:** for the backtest only, substitute the Chicago Fed National Activity Index (`CFNAI`), with thresholds rescaled, and report the backtest both with and without the two ISM rules.
+   **Bridge (added 2026-12-11 after review):** because the backtest validates the substitutes, not the live inputs, every live run also computes a shadow verdict on the substitutes and flags disagreement (6.9).
 3. **Curve history.** `T10Y3M` starts in 1982 **(guess)**. For earlier backtest months, use monthly 10-year minus 3-month bill (`GS10` minus `TB3MS`). This one needs no threshold change.
 
 ## 10. Open questions
@@ -420,9 +460,9 @@ Checked on 2026-12-10. **Troy approved the substitutes below on 2026-12-10**, an
 - [x] Backtest substitutes in section 9: approved by Troy (2026-12-10). The backtest runs from 1970 with rescaled thresholds and reports results with and without the ISM rules.
 - [ ] **(open)** Alert channel: dashboard banner only for now, or email (simplest to add next)? Needed before alerts leave the dashboard.
 - [ ] **(open)** Rate regime: is "2-year minus fed funds beyond ±0.5" an acceptable market-path proxy, given it is uncalibrated?
-- [ ] **(open)** Should the dashboard store derived values (4.3) or compute them on each page load? Storing is simpler to show; computing avoids a second copy.
+- [x] Derived values: computed on the fly, not stored (4.3), per the 2026-12-11 review.
 - [ ] Carried from the classifier doc and still open: persistence for Late (2 or 3 runs), quantitative tightening and the regime, a single recession-probability number, valuation as a rule input.
 
 ## 11. Guesses in this design
 
-Revision lookback windows for the nightly pull; FRED's morning availability time; DuckDB single-writer being a non-issue; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s; golden test months; time for Troy to enter 12 months of PMI.
+FRED's morning availability time; the 60-second writer retry being enough; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s, including payrolls vintages for the run calendar; golden test months; time for Troy to enter 12 months of PMI.

@@ -57,9 +57,48 @@ The phases are tested in a fixed order (Recession, then Early, then Late) and th
 - L4: Fed tightening, or on hold after hikes totalling 1.0 point or more in the prior 18 months.
 - L5: high-yield spread up 0.75 points or more over 3 months, from its 12-month low.
 
+**Missing data.** A rule whose input has no value for the month counts as "no data", not "not met". With one rule missing, Recession and Early need 2 of the remaining 3 and Late needs 3 of 4; with two missing, Late needs 2 of 3 and the other phases cannot be judged. A verdict that missing data could have changed is shown as provisional, and a provisional month cannot complete a phase change. These are also the rules for the backtest run without the ISM rules.
+
 **Mid** (default)
 
 - None of the above thresholds met. Typically growth steady, PMI near or above 50, unemployment falling or flat, curve positive.
+
+## Thresholds
+
+Every number in the rules above, in one table. This table is what the rules config (`config/rules/m1_classifier.yaml`) must match; a test compares them key by key. Change a number here and in the config in the same pull request, and keep the prose above in step.
+
+| Key | Rule | Parameter | Value |
+| --- | --- | --- | --- |
+| `recession.needs` | Recession | Rules needed (of 4) | 2 |
+| `R1.level` | R1 | Sahm indicator at or above | 0.5 |
+| `R2.pct_above_low` | R2 | Claims above 52-week low, % | 20 |
+| `R3.level` | R3 | High-yield spread above, % | 6.0 |
+| `R3.change_3m` | R3 | High-yield widening over 3 months, points | 2.0 |
+| `R4.ism_level` | R4 | ISM PMI below | 45 |
+| `R4.indpro_yoy` | R4 | Industrial production year over year below, % | 0 |
+| `early.needs` | Early | Rules needed (of 4) | 3 |
+| `early.window_months` | Early | Months after a Recession it is eligible | 18 |
+| `E1.ism_change_3m` | E1 | ISM rise over 3 months, points | 3 |
+| `E1.ism_start_below` | E1 | ISM level at start of window below | 50 |
+| `E2.unrate_change_3m` | E2 | Unemployment 3-month change at or below | 0 |
+| `E3.curve_level` | E3 | 10y minus 3m above, points | 1.0 |
+| `E4.hy_change_3m` | E4 | High-yield 3-month change below, points | 0 |
+| `late.needs` | Late | Rules needed (of 5) | 3 |
+| `L1.unrate_from_low` | L1 | Unemployment within this of 12-month low, points | 0.3 |
+| `L2.core_pce_yoy` | L2 | Core PCE year over year above, % | 2.5 |
+| `L3.curve_level` | L3 | 10y minus 3m below, points | 0.25 |
+| `L3.inverted_months` | L3 | Inverted at any point in the past, months | 24 |
+| `L4.hikes_total` | L4 | Hikes in prior 18 months at least, points | 1.0 |
+| `L4.hikes_window_months` | L4 | Window for those hikes, months | 18 |
+| `L5.hy_change_3m` | L5 | High-yield rise over 3 months from 12-month low, points | 0.75 |
+| `regime.window_months` | Regime | Fed funds lookback, months | 6 |
+| `regime.move` | Regime | Fed funds move for Easing or Tightening, points | 0.5 |
+| `regime.market_path` | Regime | Market-priced move over 12 months, points | 0.5 |
+| `persistence.confirm_runs` | Persistence | Monthly runs to confirm a phase | 2 |
+| `alert4.inverted_months` | Alert 4 | Months inverted before an un-inversion alerts | 6 |
+| `alert5.hy_widening` | Alert 5 | High-yield widening within one month, points | 1.5 |
+
+Missing-data thresholds (`*.needs_with_missing`) are listed in the Missing data paragraph above and in the config; they are counts, not calibrated values.
 
 ## Rate regime rules
 
@@ -94,7 +133,7 @@ Before the classifier drives allocation, it is run month by month on history fro
 - Pass bar **(guess)**: flags Recession within 3 months of each NBER start, with no more than one false Recession signal per decade.
 - Phase durations should look plausible: Early 1 to 2 years, Mid several years, Late 1 to 2 years.
 - Thresholds are tuned once on 1970 to 2005 and checked untouched on 2006 to today, to avoid fitting the past.
-- **Backtest substitutes (decided 2026-12-10):** FRED keeps only 3 years of the high-yield spread and has no ISM PMI, so the backtest uses Moody's Baa minus 10-year Treasury (`BAA10Y`, and `BAA` minus `GS10` before it) for the high-yield rules, the Chicago Fed National Activity Index (`CFNAI`) for the ISM rules, and `GS10` minus `TB3MS` for the curve before 1982. Thresholds for the substitutes are rescaled to their own history, and results are reported with and without the ISM rules. The live classifier keeps the inputs in the table above. Details: [M1 design, section 9](design/m1-macro-and-data-layer.md#9-findings-that-change-the-classifier-doc).
+- **Backtest substitutes (decided 2026-12-10):** FRED keeps only 3 years of the high-yield spread and has no ISM PMI, so the backtest uses Moody's Baa minus 10-year Treasury (`BAA10Y`, and `BAA` minus `GS10` before it) for the high-yield rules, the Chicago Fed National Activity Index (`CFNAI`) for the ISM rules, and `GS10` minus `TB3MS` for the curve before 1982. Thresholds for the substitutes are rescaled to their own history, and results are reported with and without the ISM rules. The live classifier keeps the inputs in the table above for the headline, and also computes a shadow verdict on the substitutes every month so the live thresholds are always compared with the backtested version; disagreements are flagged on the dashboard, never alerted. Details: [M1 design, section 9](design/m1-macro-and-data-layer.md#9-findings-that-change-the-classifier-doc).
 
 **Open questions**
 
