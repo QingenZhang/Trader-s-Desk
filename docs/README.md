@@ -9,7 +9,14 @@ These Markdown files are the source of truth for the design. Change them through
 | [investor-profile-weights.md](investor-profile-weights.md) | Numbers for the three investor profiles |
 | [build-plan.md](build-plan.md) | Stack, architecture and the seven build phases |
 
-Per-module design docs go in [design/](design/), one per module, in build order. First: [M1 Macro and data layer](design/m1-macro-and-data-layer.md).
+Every module has two documents, written in build order:
+
+- **Design doc** in [design/](design/): what the module does and why. Behavior, decisions, trade-offs, open questions and guesses. This is the one Troy reviews.
+- **Implementation spec** in [specs/](specs/), same file name: how to build it. Table schemas, config files, transforms, jobs and schedule, commands and the test plan.
+
+Behavior is described only in the design doc, and shapes and numbers only in the spec. Thresholds live only in the classifier doc, never in either. The spec links to the design section for each behavior. Once code exists, the committed config files and database migrations become the source for the shapes, and the spec points to them.
+
+First module: M1 Macro and data layer ([design](design/m1-macro-and-data-layer.md), [spec](specs/m1-macro-and-data-layer.md)).
 
 Visual demos live in [demo/](demo/). The [M1 Macro page preview](demo/m1-macro-preview.html) is a static mockup with dummy numbers of the page in section 6.8 of the M1 design (open the HTML file in a browser, or see the [screenshot](demo/m1-macro-preview.png)).
 
