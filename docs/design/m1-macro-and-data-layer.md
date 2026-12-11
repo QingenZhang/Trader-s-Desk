@@ -12,7 +12,8 @@ Related docs: [spec](../spec.md), [classifier rules](../macro-cycle-classifier.m
 - **M1 pulls about 30 FRED series nightly** plus one manually entered series (ISM manufacturing PMI). The classifier runs from a YAML rules file that mirrors the classifier doc exactly, so a threshold change is a config change, reviewed in a PR.
 - **Persistence and alerts are a small state machine** stored in the database: a candidate phase must hold for 2 monthly runs to be confirmed, Sahm triggers Recession at once, and the five alert rules fire only on transitions.
 - **Claude writes one short paragraph per monthly run** explaining what changed (Claude API, as Troy decided). The verdict itself is always rule-based; the paragraph never changes it.
-- **Two findings change the classifier doc** (section 9): FRED now keeps only 3 years of the ICE BofA high-yield spread, and ISM PMI history is not freely downloadable. Both break the 1970-onward backtest as written, and both have proposed substitutes for the backtest only.
+- **Two findings change the classifier doc** (section 9): FRED now keeps only 3 years of the ICE BofA high-yield spread, and ISM PMI history is not freely downloadable. Both break the 1970-onward backtest as written, and both have substitutes.
+- **Two classifier variants run side by side** (section 6.9): the *primary* variant uses the live inputs and drives the headline; the *shadow* variant swaps in the substitutes and is the one the backtest validates. Every monthly run writes both, and the dashboard flags when they disagree, so the untested live thresholds are always checked against a backtested twin.
 
 ## 2. Scope
 
@@ -125,6 +126,7 @@ Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, rea
 | `module` | VARCHAR | `m1` |
 | `as_of` | DATE | Data cut-off the run used |
 | `run_kind` | VARCHAR | `monthly`, `weekly_check`, `backtest` |
+| `variant` | VARCHAR | `primary` (live inputs) or `shadow` (substitute inputs), section 6.9; null for modules without variants |
 | `headline` | VARCHAR | "Late cycle, On hold" |
 | `label` | JSON | Machine-readable: `{"phase":"late","regime":"on_hold"}` |
 | `confidence` | JSON | `{"rules_met":4,"rules_total":5,"months_in_phase":7}` |
@@ -133,7 +135,7 @@ Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, rea
 | `config_hash` | VARCHAR | Hash of the rules YAML used, so old verdicts stay explainable after a threshold change |
 | `created_at` | TIMESTAMP | |
 
-**`m1_state`**: the classifier's persistence state, one row per monthly run (section 6.5): `as_of`, `raw_phase`, `candidate_phase`, `candidate_count`, `confirmed_phase`, `confirmed_since`, `regime`, `regime_since`, `run_kind`.
+**`m1_state`**: the classifier's persistence state, one row per monthly run and variant (section 6.5): `as_of`, `variant`, `raw_phase`, `candidate_phase`, `candidate_count`, `confirmed_phase`, `confirmed_since`, `regime`, `regime_since`, `run_kind`.
 
 **`alerts`**: `alert_id`, `rule_id`, `fired_at`, `as_of`, `before` (JSON), `after` (JSON), `message`, `m5_impact` (text), `delivered_via`, `delivered_at`, `acknowledged_at`.
 
@@ -236,7 +238,7 @@ The classifier's nine inputs first, then the dashboard-only series the spec list
 | `fed_funds` | Effective fed funds rate | `DFF` (daily), `FEDFUNDS` (monthly) | d, m | L4, regime | |
 | `ust_2y` | 2-year Treasury yield | `DGS2` | d | Regime (market path proxy) | Build plan picked "2-year minus fed funds" as the proxy |
 
-**Backtest substitutes** (approved for the Phase 2 backtest only; the live classifier keeps the inputs above, section 9)
+**Substitute inputs** (approved for the backtest; also used live by the shadow variant, section 6.9. The primary variant keeps the inputs above)
 
 | Key | Indicator | Source ID | Replaces | Notes |
 | --- | --- | --- | --- | --- |
@@ -305,6 +307,13 @@ regime:
   window: 6m
   move_threshold: 0.5
   market_path: {proxy: ust_2y_minus_fed_funds, threshold: 0.5}
+variants:               # section 6.9
+  primary: {}           # live inputs, thresholds as in the classifier doc
+  shadow:
+    swap:
+      hy_oas: {series: baa_10y, thresholds: rescaled}      # R3, E4, L5
+      ism_mfg: {series: cfnai, thresholds: rescaled}       # R4, E1
+      curve_10y3m: {series: curve_gs10_tb3ms, before: 1982-01-01}
 ```
 
 - Rule tests are a small fixed vocabulary (`level_gt`, `level_gte`, `level_lt`, `change_gte`, `change_lte`, `yoy_lt`, `yoy_gt`, `pct_above_low`, `within_of_low`, `inverted_within`), plus `any` and `all`. Adding a test type is a code change; changing a number is a config change.
@@ -322,6 +331,8 @@ For a given `as_of` date (today for live runs, any past date for the backtest):
 6. **Apply persistence** (6.5) to get the confirmed phase.
 7. **Write** the verdict record and the `m1_state` row; evaluate alert rules (6.7); request the Claude note (5).
 8. **Confidence** is reported as "rules met of rules in the confirmed phase", plus months in the confirmed phase. For Mid, which has no rules, confidence shows how far the nearest other phase is from its threshold, for example "Mid; Late 2 of 5, needs 3" **(guess: this reads better than a blank)**.
+
+Live monthly runs do steps 1 to 7 once per variant (6.9); only the primary variant raises alerts and gets a Claude note.
 
 The weekly check runs steps 1 to 4 on the latest data and stores a `weekly_check` verdict. It can raise alerts 3 to 5 and show "early warning: Recession rules 1 of 4 met" on the page, but it never changes `m1_state` (the classifier doc: a weekly check cannot change the phase on its own).
 
@@ -368,7 +379,7 @@ The classifier doc's five events are the only alerts. Each fires on a transition
 Order follows the classifier doc's headline description. Built with Streamlit and Plotly.
 
 1. **Status strip:** data freshness ("FRED updated 06:31 today"), any open data-check warnings, any unacknowledged alert banner, and the ISM entry reminder when due.
-2. **Headline:** large type, for example "Late cycle · On hold", with "4 of 5 rules · 7 months in phase" beneath, and the Claude note under that.
+2. **Headline:** large type, for example "Late cycle · On hold", with "4 of 5 rules · 7 months in phase" beneath, and the Claude note under that. Beside it, one line for the shadow variant: "Backtested version agrees" in grey, or "Backtested version says Mid" in amber when the two differ (6.9).
 3. **Rule checklist:** one row per rule of the confirmed phase and of the nearest competing phase: rule text, current value, threshold, met (green) or not (grey), or no data (amber). A toggle shows all 13 rules.
 4. **Phase history strip:** a horizontal band of confirmed phases by month since the start of stored history, with NBER recessions shaded. Before the backtest exists, the strip starts at the first live run.
 5. **Indicator cards:** one per series in 6.1, grouped as in the spec (growth, labor, inflation, rates, liquidity and credit, other). Each card shows the latest value and date, change, 20-year percentile, and a 5-year sparkline; clicking opens the full chart with NBER shading and the rule threshold drawn as a line where one applies.
@@ -376,11 +387,22 @@ Order follows the classifier doc's headline description. Built with Streamlit an
 
 The page reads only from the store, so it loads instantly and shows the last good state when a job fails. M2's half (Fear & Greed placeholder, valuation) sits below it in the Phase 1 build.
 
+### 6.9 Primary and shadow variants
+
+Troy decided the live classifier keeps the original inputs (high-yield spread, ISM PMI) while the 1970 backtest uses substitutes. That leaves the live thresholds untested, because the backtest validates a different set of inputs. The bridge is to run both, always:
+
+- **Primary** uses the inputs in the classifier doc and drives the headline, persistence, alerts and the Claude note. Nothing about Troy's decision changes.
+- **Shadow** is the same rules file with the substitute inputs swapped in (`variants.shadow.swap` in 6.3) and their rescaled thresholds. It is exactly the classifier the Phase 2 backtest validates, so it carries a track record back to 1970.
+- Each live monthly run writes one verdict and one `m1_state` row per variant. Shadow persistence is tracked separately, so its confirmed phase is a true replay of the backtested logic.
+- **Disagreement:** when the confirmed phases differ, the dashboard shows the amber line in 6.8 and the verdict evidence lists which swapped rules differ. A disagreement never fires an alert; it is a prompt to look, not a signal.
+- **Calibrating the primary thresholds:** the overlap months, when both inputs exist (FRED's 3 years of high-yield history plus everything the desk stores from now on, and every ISM month Troy enters), are compared rule by rule in the backtest report. If the high-yield or ISM rules disagree with their substitutes more than about one month in five **(guess)**, the primary thresholds get revisited in a PR.
+- **Exit:** if the overlap shows the substitutes are as good, switching the headline to the shadow variant is one config line. That is Troy's call, not automatic.
+
 ## 7. Phase 2 backtest hooks
 
 The backtest is a later phase, but the design makes it cheap:
 
-- The classifier is a pure function of `(as_of, store, rules config)`, so the backtest is a loop over month-ends calling the same code with `run_kind = backtest`, writing to `verdicts` and a separate `m1_state_backtest`.
+- The classifier is a pure function of `(as_of, store, rules config)`, so the backtest is a loop over month-ends calling the same code with `run_kind = backtest`, writing to `verdicts` and a separate `m1_state_backtest`. The backtest runs the shadow variant (6.9) for its full history and the primary variant only where its inputs exist.
 - `alfred_backfill` loads vintages for every classifier input. **(guess)** ALFRED vintage coverage for many series starts in the 1990s or later; for earlier months, the backtest uses the first-release value where ALFRED has it and the current value otherwise, and flags those months as "revised data" in the results.
 - The backtest's pass bar and train/test split come from the classifier doc and are not restated here.
 
@@ -395,6 +417,7 @@ The backtest is a later phase, but the design makes it cheap:
 | Phase selection | Order (Recession wins over Late when both qualify), Early only within 18 months of a Recession, Mid default |
 | Persistence | Table in 6.5 as cases, including the Sahm immediate exit and a missed month |
 | Regime | Fed-action cases, market-path override when they disagree |
+| Variants | One live run writes a primary and a shadow verdict; the swap uses the substitute series and rescaled thresholds; only primary raises alerts or requests a note; a phase disagreement shows on the page but fires nothing |
 | Alerts | Each rule fires once on its transition, not while the condition holds, and re-arms as specified; backtest runs never deliver |
 | Config parity | The YAML thresholds match the numbers in `docs/macro-cycle-classifier.md` (parsed from the doc's rule lines) |
 | Golden months | Five or six historical months with known inputs (for example a month inside 2008 and one in mid-2019) produce the expected raw phase; inputs are stored as fixtures so the test needs no network **(guess: which months; chosen when implementing)** |
@@ -413,6 +436,7 @@ Checked on 2026-12-10. **Troy approved the substitutes below on 2026-12-10**, an
    **Proposal:** keep the high-yield spread for live use, and store the Moody's Baa minus 10-year spread (`BAA10Y`, and `BAA` minus `GS10` before it) for the backtest with thresholds rescaled to that series' own history. The desk also starts accumulating its own high-yield history from now on, since stored observations are never deleted.
 2. **ISM PMI history.** ISM data left FRED in 2016 and is not freely downloadable in bulk **(guess on the bulk part)**. Live use works through manual entry (6.2), but the backtest needs 50 years of it for R4 and E1.
    **Proposal:** for the backtest only, substitute the Chicago Fed National Activity Index (`CFNAI`), with thresholds rescaled, and report the backtest both with and without the two ISM rules.
+   **Bridge (added 2026-12-11 after review):** because the backtest validates the substitutes, not the live inputs, every live run also computes a shadow verdict on the substitutes and flags disagreement (6.9).
 3. **Curve history.** `T10Y3M` starts in 1982 **(guess)**. For earlier backtest months, use monthly 10-year minus 3-month bill (`GS10` minus `TB3MS`). This one needs no threshold change.
 
 ## 10. Open questions
