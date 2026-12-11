@@ -11,6 +11,8 @@ These Markdown files are the source of truth for the design. Change them through
 
 Per-module design docs go in [design/](design/), one per module, in build order. First: [M1 Macro and data layer](design/m1-macro-and-data-layer.md).
 
+Visual demos live in [demo/](demo/). The [M1 Macro page preview](demo/m1-macro-preview.html) is a static mockup with dummy numbers of the page in section 6.8 of the M1 design (open the HTML file in a browser, or see the [screenshot](demo/m1-macro-preview.png)).
+
 ## Decisions made after these docs were exported (2026-12-10)
 
 These settle open items in the docs above. The docs themselves will be updated as each module's design touches them.
