@@ -51,13 +51,13 @@ The phases are tested in a fixed order (Recession, then Early, then Late) and th
 
 **Late** (needs 3 of 5)
 
-- L1: unemployment within 0.3 points of its 12-month low and no longer falling.
+- L1: unemployment within 0.3 points of its 12-month low and no longer falling (3-month change at or above 0).
 - L2: core PCE inflation above 2.5%.
 - L3: yield curve 10y minus 3m below 0.25, or inverted at any point in the past 24 months.
-- L4: Fed tightening, or on hold after hikes totalling 1.0 point or more in the prior 18 months.
-- L5: high-yield spread up 0.75 points or more over 3 months, from its 12-month low.
+- L4: Fed tightening, or not easing after fed funds rose 1.0 point or more from its lowest level in the prior 18 months (net rise, not the sum of every hike).
+- L5: high-yield spread at least 0.75 points above its lowest level of the past 3 months, where that low was also its 12-month low.
 
-**Missing data.** A rule whose input has no value for the month counts as "no data", not "not met". With one rule missing, Recession and Early need 2 of the remaining 3 and Late needs 3 of 4; with two missing, Late needs 2 of 3 and the other phases cannot be judged. A verdict that missing data could have changed is shown as provisional, and a provisional month cannot complete a phase change. These are also the rules for the backtest run without the ISM rules.
+**Missing data.** A rule whose input has no value for the month counts as "no data", not "not met". With one rule missing, Recession and Early need 2 of the remaining 3 and Late needs 3 of 4; with two missing, Late needs 2 of 3 and the other phases cannot be judged. A rule with two parts is only "no data" when the missing part could change its answer (R4 with no ISM value but industrial production up is "not met"). A verdict that missing data could have changed is shown as provisional, and a provisional month cannot complete a phase change. These are also the rules for the backtest run without the ISM rules.
 
 **Mid** (default)
 
@@ -85,18 +85,22 @@ Every number in the rules above, in one table. This table is what the rules conf
 | `E4.hy_change_3m` | E4 | High-yield 3-month change below, points | 0 |
 | `late.needs` | Late | Rules needed (of 5) | 3 |
 | `L1.unrate_from_low` | L1 | Unemployment within this of 12-month low, points | 0.3 |
+| `L1.unrate_change_3m` | L1 | Unemployment 3-month change at or above ("no longer falling") | 0 |
 | `L2.core_pce_yoy` | L2 | Core PCE year over year above, % | 2.5 |
 | `L3.curve_level` | L3 | 10y minus 3m below, points | 0.25 |
 | `L3.inverted_months` | L3 | Inverted at any point in the past, months | 24 |
-| `L4.hikes_total` | L4 | Hikes in prior 18 months at least, points | 1.0 |
+| `L4.hikes_total` | L4 | Net rise from lowest fed funds in the window at least, points | 1.0 |
 | `L4.hikes_window_months` | L4 | Window for those hikes, months | 18 |
-| `L5.hy_change_3m` | L5 | High-yield rise over 3 months from 12-month low, points | 0.75 |
+| `L5.hy_change_3m` | L5 | High-yield above its 3-month low (which is also its 12-month low), points | 0.75 |
 | `regime.window_months` | Regime | Fed funds lookback, months | 6 |
 | `regime.move` | Regime | Fed funds move for Easing or Tightening, points | 0.5 |
 | `regime.market_path` | Regime | Market-priced move over 12 months, points | 0.5 |
 | `persistence.confirm_runs` | Persistence | Monthly runs to confirm a phase | 2 |
+| `alert3.rearm_below` | Alert 3 | Sahm must fall below this before it can alert again **(guess)** | 0.4 |
 | `alert4.inverted_months` | Alert 4 | Months inverted before an un-inversion alerts | 6 |
 | `alert5.hy_widening` | Alert 5 | High-yield widening within one month, points | 1.5 |
+| `alert5.window_trading_days` | Alert 5 | "One month" measured as this many trading days **(guess)** | 21 |
+| `alert5.rearm_days` | Alert 5 | Days before it can alert again **(guess)** | 30 |
 
 Missing-data thresholds (`*.needs_with_missing`) are listed in the Missing data paragraph above and in the config; they are counts, not calibrated values.
 

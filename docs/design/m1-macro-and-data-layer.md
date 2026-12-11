@@ -277,47 +277,168 @@ ISM publishes the manufacturing PMI on the first business day of each month in a
 
 ### 6.3 Rules configuration
 
-The classifier doc is the source of truth for thresholds; `config/rules/m1_classifier.yaml` is its machine copy. Every number lives in one place in the doc, its "Thresholds" table (one row per rule parameter, with a stable `rule.param` key such as `R3.level`). A test (section 8) reads that table and fails if it and the YAML disagree on any number or if either has a key the other lacks, so a change to one without the other cannot merge. Example shape:
+The classifier doc is the source of truth for thresholds; `config/rules/m1_classifier.yaml` is its machine copy. Every number lives in one place in the doc, its "Thresholds" table (one row per parameter, with a stable key such as `R3.level`).
+
+**How the YAML maps to the table.** The YAML holds a flat `thresholds` map whose keys and values are exactly the table's. Rules never contain a number; they name a key (`threshold: R3.level`). The parity test (section 8) therefore has two simple checks: the `thresholds` map equals the table, key for key and value for value, and every key a rule names exists in the map while every key in the map is named by at least one rule, regime, persistence or alert entry. Lookback windows that the prose fixes ("over 3 months", "12-month low", "52-week low") are part of the transform's name, not parameters; windows the table lists (`L3.inverted_months`, `L4.hikes_window_months`, `early.window_months`, `regime.window_months`) are referenced by key like any other number. The missing-data counts (`needs_with_missing`) are structural and live only in the YAML, as the classifier doc says.
+
+#### 6.3.1 Monthly values and transforms
+
+- **Month m** is the latest month with a published value for that series as of `as_of`. Each series has its own m (payrolls and unemployment are usually one month behind `as_of`, core PCE two).
+- **Daily series** (`hy_oas`, `curve_10y3m`, `ust_2y`) become monthly values by the calendar-month mean. A month needs at least 10 daily values, otherwise it is missing. **Weekly claims** are used at their native weekly frequency (R2 says "52-week").
+- **Monthly fed funds** uses `FEDFUNDS` (already a monthly mean); `DFF` is only for the daily card.
+- Transforms, all computed on the fly (4.3). x(m-k) means the monthly value k months before m.
+
+| Transform | Definition | Needs |
+| --- | --- | --- |
+| `level` | x(m) | x(m) |
+| `change_3m` | x(m) - x(m-3) | x(m), x(m-3) |
+| `change_6m` | x(m) - x(m-6) | x(m), x(m-6) |
+| `level_3m_ago` | x(m-3) | x(m-3) |
+| `yoy_pct` | 100 × (x(m) / x(m-12) - 1) | x(m), x(m-12) |
+| `above_low_12m` | x(m) - min(x(m-11) … x(m)), in points | at least 10 of the 12 months, including x(m) |
+| `above_low_3m` | x(m) - min(x(m-3) … x(m)), in points | all 4 months |
+| `low_3m_is_low_12m` | true when min(x(m-3) … x(m)) equals min(x(m-11) … x(m)) | as `above_low_12m` |
+| `pct_above_low_52w` | 100 × (x(w) / min(x(w-51) … x(w)) - 1) on the latest weekly value w | at least 48 of the 52 weeks, including x(w) |
+| `inverted_within(n)` | true when any monthly value from x(m-n+1) to x(m) is below 0 | at least n - 2 of the n months |
+| `rise_from_low(n)` | x(m) - min(x(m-n) … x(m)), in points | at least n - 2 of the n + 1 months, including x(m) |
+| `fed_action` | `tightening` if fed funds `change_6m` ≥ `regime.move`, `easing` if ≤ -`regime.move`, else `on_hold` | as `change_6m` |
+
+A transform whose "Needs" are not met returns no data.
+
+#### 6.3.2 Three-valued logic
+
+Every condition returns met, not met or no data. `all` and `any` combine them so that missing data only matters when it could change the answer:
+
+- `all`: not met if any part is not met; otherwise no data if any part has no data; otherwise met.
+- `any`: met if any part is met; otherwise no data if any part has no data; otherwise not met.
+
+So R4 with no ISM value but industrial production up year over year is "not met", not "no data", because ISM could not change it. Only a rule that ends as no data counts toward `needs_with_missing` (6.4).
+
+#### 6.3.3 Readings chosen for the ambiguous rules
+
+The classifier doc's prose allows more than one reading for three rules. The design picks one, and the doc's prose now states it:
+
+- **L1 "no longer falling"**: the 3-month change in unemployment is at or above 0 (a new key, `L1.unrate_change_3m` = 0). This mirrors E2's window, so one noisy month cannot flip it. Alternative not taken: the 1-month change.
+- **L4 "hikes totalling 1.0 point in the prior 18 months"**: the net rise of monthly fed funds from its lowest point in the past 18 months to now, not the sum of every hike. Net rise is not inflated by small up-and-down moves in monthly averages, and it shrinks automatically once the Fed starts cutting. "On hold" means `fed_action` is not `easing`. L4 uses the Fed's own moves only; the market-path proxy is not part of it, so an uncalibrated proxy cannot move a phase rule.
+- **L5 "up 0.75 points over 3 months, from its 12-month low"**: the spread is at least 0.75 above its lowest monthly value of the past 3 months, and that low was also the lowest of the past 12 months. That is the literal reading: a fresh widening off the cycle low. Alternative not taken: 0.75 above the 12-month low at any time, which keeps firing long after the widening.
+- **"Inverted"** (L3, alert 4) means a negative monthly mean of `curve_10y3m`, not a single negative day.
+
+#### 6.3.4 The rules file
+
+The complete file. `variants` is unchanged from section 6.9.
 
 ```yaml
-version: 0.1
+version: 0.2
+
+thresholds:                    # identical to the classifier doc's Thresholds table
+  recession.needs: 2
+  R1.level: 0.5
+  R2.pct_above_low: 20
+  R3.level: 6.0
+  R3.change_3m: 2.0
+  R4.ism_level: 45
+  R4.indpro_yoy: 0
+  early.needs: 3
+  early.window_months: 18
+  E1.ism_change_3m: 3
+  E1.ism_start_below: 50
+  E2.unrate_change_3m: 0
+  E3.curve_level: 1.0
+  E4.hy_change_3m: 0
+  late.needs: 3
+  L1.unrate_from_low: 0.3
+  L1.unrate_change_3m: 0
+  L2.core_pce_yoy: 2.5
+  L3.curve_level: 0.25
+  L3.inverted_months: 24
+  L4.hikes_total: 1.0
+  L4.hikes_window_months: 18
+  L5.hy_change_3m: 0.75
+  regime.window_months: 6
+  regime.move: 0.5
+  regime.market_path: 0.5
+  persistence.confirm_runs: 2
+  alert3.rearm_below: 0.4
+  alert4.inverted_months: 6
+  alert5.hy_widening: 1.5
+  alert5.window_trading_days: 21
+  alert5.rearm_days: 30
+
 phases:
   recession:
     order: 1
-    needs: 2            # of 4
-    needs_with_missing: {1: 2, 2: unknown}   # rules without data -> needs; section 6.4
+    needs: recession.needs
+    needs_with_missing: {1: 2, 2: unknown}
     rules:
-      R1: {series: sahm, test: level_gte, value: 0.5, immediate: true}
-      R2: {series: claims_4wk, test: pct_above_low, window: 52w, value: 20}
-      R3: {any:
-            - {series: hy_oas, test: level_gt, value: 6.0}
-            - {series: hy_oas, test: change_gte, window: 3m, value: 2.0}}
-      R4: {all:
-            - {series: ism_mfg, test: level_lt, value: 45}
-            - {series: indpro, test: yoy_lt, value: 0}}
+      R1: {series: sahm, transform: level, op: gte, threshold: R1.level, immediate: true}
+      R2: {series: claims_4wk, transform: pct_above_low_52w, op: gte, threshold: R2.pct_above_low}
+      R3:
+        any:
+          - {series: hy_oas, transform: level, op: gt, threshold: R3.level}
+          - {series: hy_oas, transform: change_3m, op: gte, threshold: R3.change_3m}
+      R4:
+        all:
+          - {series: ism_mfg, transform: level, op: lt, threshold: R4.ism_level}
+          - {series: indpro, transform: yoy_pct, op: lt, threshold: R4.indpro_yoy}
+
   early:
     order: 2
-    needs: 3            # of 4
+    needs: early.needs
     needs_with_missing: {1: 2, 2: unknown}
-    only_within_months_after: {phase: recession, months: 18}
+    eligible_after_recession_months: early.window_months
     rules:
-      E1: {all:
-            - {series: ism_mfg, test: change_gte, window: 3m, value: 3}
-            - {series: ism_mfg, test: level_lt, value: 50, at: start_of_window}}
-      # E2 to E4 ...
+      E1:
+        all:
+          - {series: ism_mfg, transform: change_3m, op: gte, threshold: E1.ism_change_3m}
+          - {series: ism_mfg, transform: level_3m_ago, op: lt, threshold: E1.ism_start_below}
+      E2: {series: unrate, transform: change_3m, op: lte, threshold: E2.unrate_change_3m}
+      E3: {series: curve_10y3m, transform: level, op: gt, threshold: E3.curve_level}
+      E4: {series: hy_oas, transform: change_3m, op: lt, threshold: E4.hy_change_3m}
+
   late:
     order: 3
-    needs: 3            # of 5
+    needs: late.needs
     needs_with_missing: {1: 3, 2: 2, 3: unknown}
-    rules: {}           # L1 to L5 ...
+    rules:
+      L1:
+        all:
+          - {series: unrate, transform: above_low_12m, op: lte, threshold: L1.unrate_from_low}
+          - {series: unrate, transform: change_3m, op: gte, threshold: L1.unrate_change_3m}
+      L2: {series: core_pce, transform: yoy_pct, op: gt, threshold: L2.core_pce_yoy}
+      L3:
+        any:
+          - {series: curve_10y3m, transform: level, op: lt, threshold: L3.curve_level}
+          - {series: curve_10y3m, transform: inverted_within, window: L3.inverted_months, op: is_true}
+      L4:
+        any:
+          - {series: fed_funds, transform: fed_action, op: eq, value: tightening}
+          - all:
+              - {series: fed_funds, transform: fed_action, op: ne, value: easing}
+              - {series: fed_funds, transform: rise_from_low, window: L4.hikes_window_months,
+                 op: gte, threshold: L4.hikes_total}
+      L5:
+        all:
+          - {series: hy_oas, transform: above_low_3m, op: gte, threshold: L5.hy_change_3m}
+          - {series: hy_oas, transform: low_3m_is_low_12m, op: is_true}
+
   mid: {order: 4, default: true}
-persistence: {confirm_runs: 2, immediate_exits: [R1]}
-regime:
-  window: 6m
-  move_threshold: 0.5
-  market_path: {proxy: ust_2y_minus_fed_funds, threshold: 0.5}
-variants:               # section 6.9
-  primary: {}           # live inputs, thresholds as in the classifier doc
+
+persistence:
+  confirm_runs: persistence.confirm_runs
+  immediate_exits: [R1]
+
+regime:                        # section 6.6
+  fed_action: {series: fed_funds, window: regime.window_months, move: regime.move}
+  market_path: {proxy: ust_2y_minus_fed_funds, threshold: regime.market_path}
+
+alerts:                        # section 6.7
+  alert3: {series: sahm, fire_gte: R1.level, rearm_below: alert3.rearm_below}
+  alert4: {series: curve_10y3m, min_inverted_months: alert4.inverted_months}
+  alert5: {series: hy_oas, frequency: daily, widening: alert5.hy_widening,
+           window_trading_days: alert5.window_trading_days, rearm_days: alert5.rearm_days}
+
+variants:                      # section 6.9
+  primary: {}
   shadow:
     swap:
       hy_oas: {series: baa_10y, thresholds: rescaled}      # R3, E4, L5
@@ -325,16 +446,16 @@ variants:               # section 6.9
       curve_10y3m: {series: curve_gs10_tb3ms, before: 1982-01-01}
 ```
 
-- Rule tests are a small fixed vocabulary (`level_gt`, `level_gte`, `level_lt`, `change_gte`, `change_lte`, `yoy_lt`, `yoy_gt`, `pct_above_low`, `within_of_low`, `inverted_within`), plus `any` and `all`. Adding a test type is a code change; changing a number is a config change.
-- Each rule records its inputs and the value compared, which becomes the evidence list.
+- Operators are `gt`, `gte`, `lt`, `lte`, `eq`, `ne` and `is_true`, plus `any` and `all`. Adding a transform or operator is a code change; changing a number is a config change in both the YAML and the classifier doc's table.
+- Each condition records its series, transform, month, value and threshold, which become the verdict's evidence list.
 
 ### 6.4 Classifier run
 
 For a given `as_of` date (the day of the jobs report for live monthly runs; the historical jobs-report dates in 7 for the backtest):
 
-1. **Assemble inputs.** For each input, read the point-in-time series as of `as_of`. Daily and weekly series are turned into monthly values by averaging over the calendar month **(guess: average rather than month-end, to reduce noise)**. The "current month" for monthly data is the latest month published by `as_of`, which is usually the prior month.
-2. **Compute transforms** listed in the rules file (year-over-year, 3-month change, distance from 12-month or 52-week low, "inverted at any point in the past 24 months").
-3. **Evaluate rules.** Each rule returns met, not met, or no data, with its value and threshold.
+1. **Assemble inputs.** For each input, read the point-in-time series as of `as_of` and build monthly values as in 6.3.1 (daily series by calendar-month mean **(guess: mean rather than month-end, to reduce noise)**; weekly claims stay weekly). Each series' month m is its latest month published by `as_of`.
+2. **Compute transforms** named in the rules file (6.3.1).
+3. **Evaluate rules.** Each rule returns met, not met, or no data, with its value and threshold, combining parts with the three-valued logic in 6.3.2.
 4. **Pick the raw phase.** Test phases in order Recession, Early, Late; the first whose count of met rules reaches its threshold wins; otherwise Mid. A rule whose input has no value for the month is "no data", never "not met":
    - The threshold comes from `needs` when every rule of the phase has data, and from `needs_with_missing` (keyed by the number of rules without data) otherwise. Recession and Early drop from "2 of 4" and "3 of 4" to "2 of 3"; Late drops from "3 of 5" to "3 of 4", then "2 of 3".
    - When the table says `unknown` (too few rules left to judge), the phase can be neither confirmed nor ruled out. Testing continues down the order, and the verdict is provisional.
@@ -427,15 +548,15 @@ The backtest is a later phase, but the design makes it cheap:
 | --- | --- |
 | Point-in-time store | A job can write while the dashboard process has served a page (no connection left open); the writer waits and then fails cleanly if a reader holds the file; revision handling (a changed value closes the old row and opens a new one), idempotent reruns, "as of" queries return the value known on that date and not a later revision |
 | Ingestion | Vintage handling: a recorded response with two vintages of the same month produces two rows with the right `realtime_start` dates, and a value is never stamped with the fetch date; parsing of recorded FRED responses (fixtures saved from real calls, including `.` missing values and revisions); retry and rate limiter behavior with a fake clock; partial failure marks the run `partial` and keeps other series |
-| Transforms | Each transform against hand-computed values on short synthetic series (year-over-year, 3-month change, distance from 52-week low, "inverted within 24 months") |
-| Rules | One test per rule at, just above and just below its threshold; `no data` handling; `any`/`all` composition |
+| Transforms | Each transform in 6.3.1 against hand-computed values, including the "Needs" cases that return no data (a month missing inside a window, fewer than 10 daily values) |
+| Rules | One test per rule at, just above and just below its threshold; three-valued `any`/`all` (6.3.2), including R4 with ISM missing but industrial production up, which must be "not met"; the L4 and L5 readings in 6.3.3, including a Fed that hiked 1.5 then cut 0.5 (L4 met only while not easing) and a spread that widened off a low older than 3 months (L5 not met) |
 | Phase selection | Order (Recession wins over Late when both qualify), Early only within 18 months of a Recession, Mid default; each `needs_with_missing` entry, `unknown` falling through as provisional, and a missing rule that could not have changed the answer leaving the verdict non-provisional |
 | Backtest calendar | `m1_run_calendar` picks the first `PAYEMS` vintage holding the prior month, falls back to the first Friday only where no vintage exists, and the backtest's data for a month matches what a live run on that date would see |
 | Persistence | Table in 6.5 as cases, including the Sahm immediate exit, a missed month, and a provisional run that cannot complete a confirmation |
 | Regime | Fed-action cases, market-path override when they disagree |
 | Variants | One live run writes a primary and a shadow verdict; the swap uses the substitute series and rescaled thresholds; only primary raises alerts or requests a note; a phase disagreement shows on the page but fires nothing |
 | Alerts | Each rule fires once on its transition, not while the condition holds, and re-arms as specified; backtest runs never deliver |
-| Config parity | Every row of the Thresholds table in `docs/macro-cycle-classifier.md` matches the YAML value with the same key, and neither side has extra keys; the prose rule lines are not parsed |
+| Config parity | The YAML's `thresholds` map equals the Thresholds table in `docs/macro-cycle-classifier.md` key for key and value for value; every key a rule, regime, persistence or alert entry names exists in the map; every map key is named at least once; no rule contains a literal number. The prose rule lines are not parsed |
 | Golden months | Five or six historical months with known inputs (for example a month inside 2008 and one in mid-2019) produce the expected raw phase; inputs are stored as fixtures so the test needs no network **(guess: which months; chosen when implementing)** |
 | Claude note | The call is mocked in tests; one test checks a note mentioning a rule not in the evidence is rejected; a failed call leaves `note` null and the run succeeds |
 | Dashboard | A smoke test renders the page against a fixture database without errors |
