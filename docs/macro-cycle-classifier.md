@@ -57,6 +57,8 @@ The phases are tested in a fixed order (Recession, then Early, then Late) and th
 - L4: Fed tightening, or on hold after hikes totalling 1.0 point or more in the prior 18 months.
 - L5: high-yield spread up 0.75 points or more over 3 months, from its 12-month low.
 
+**Missing data.** A rule whose input has no value for the month counts as "no data", not "not met". With one rule missing, Recession and Early need 2 of the remaining 3 and Late needs 3 of 4; with two missing, Late needs 2 of 3 and the other phases cannot be judged. A verdict that missing data could have changed is shown as provisional, and a provisional month cannot complete a phase change. These are also the rules for the backtest run without the ISM rules.
+
 **Mid** (default)
 
 - None of the above thresholds met. Typically growth steady, PMI near or above 50, unemployment falling or flat, curve positive.

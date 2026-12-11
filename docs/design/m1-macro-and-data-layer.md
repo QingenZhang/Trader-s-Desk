@@ -134,7 +134,8 @@ Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, rea
 | `variant` | VARCHAR | `primary` (live inputs) or `shadow` (substitute inputs), section 6.9; null for modules without variants |
 | `headline` | VARCHAR | "Late cycle, On hold" |
 | `label` | JSON | Machine-readable: `{"phase":"late","regime":"on_hold"}` |
-| `confidence` | JSON | `{"rules_met":4,"rules_total":5,"months_in_phase":7}` |
+| `confidence` | JSON | `{"rules_met":4,"rules_total":5,"rules_no_data":0,"months_in_phase":7}` |
+| `provisional` | BOOLEAN | True when any rule lacked data and that could have changed the raw phase (6.4) |
 | `evidence` | JSON | List of `{rule_id, met, value, threshold, series_key, obs_date}` |
 | `note` | VARCHAR | Claude-written paragraph; null if the call failed |
 | `config_hash` | VARCHAR | Hash of the rules YAML used, so old verdicts stay explainable after a threshold change |
@@ -201,7 +202,7 @@ Run after each ingest; results go to `data_checks` and the top of the dashboard.
 | Gaps | A missing period inside the history of a monthly or weekly series | warn |
 | Jumps | Change larger than 6 standard deviations of the series' own changes **(guess)** | warn |
 | Discontinued | FRED metadata says the series ended, or its notes mention discontinuation | fail |
-| Rule input missing | Any classifier input has no value for the as-of month | fail: the monthly run still writes a verdict, but marks the affected rules "no data" and shows it |
+| Rule input missing | Any classifier input has no value for the as-of month | fail: the monthly run still writes a verdict, marks the affected rules "no data", applies the missing-data thresholds (6.4) and marks the verdict provisional when it matters |
 | History truncation | Earliest available `obs_date` is later than the catalog's `history_start` | warn (this is how the ICE BofA change in section 9 would have been caught) |
 
 ### 4.8 History and percentile helper
@@ -272,7 +273,7 @@ ISM publishes the manufacturing PMI on the first business day of each month in a
 
 - The dashboard shows an "Enter ISM PMI" box from the release day until a value is entered, with the month pre-filled. CLI entry is the alternative.
 - Validation: value between 25 and 75, month not already entered (a correction replaces it and keeps the old row closed, as with any revision).
-- Until a month's PMI is entered, rules R4 and E1 show "no data" and count as not met; the verdict says which rules lacked data.
+- Until a month's PMI is entered, rules R4 and E1 show "no data" and the thresholds in 6.4 apply, so the verdict is provisional where it matters. When the value is entered (with its official release date as `realtime_start`, so it was legitimately known on the run date), the monthly run for that month is redone and replaces the provisional verdict.
 - **Initial history:** the live rules need at least 4 months (E1 looks back 3 months). Troy types in the last 12 months once from ISM's monthly reports **(guess: about 10 minutes)**.
 
 ### 6.3 Rules configuration
@@ -285,6 +286,7 @@ phases:
   recession:
     order: 1
     needs: 2            # of 4
+    needs_with_missing: {1: 2, 2: unknown}   # rules without data -> needs; section 6.4
     rules:
       R1: {series: sahm, test: level_gte, value: 0.5, immediate: true}
       R2: {series: claims_4wk, test: pct_above_low, window: 52w, value: 20}
@@ -297,6 +299,7 @@ phases:
   early:
     order: 2
     needs: 3            # of 4
+    needs_with_missing: {1: 2, 2: unknown}
     only_within_months_after: {phase: recession, months: 18}
     rules:
       E1: {all:
@@ -306,6 +309,7 @@ phases:
   late:
     order: 3
     needs: 3            # of 5
+    needs_with_missing: {1: 3, 2: 2, 3: unknown}
     rules: {}           # L1 to L5 ...
   mid: {order: 4, default: true}
 persistence: {confirm_runs: 2, immediate_exits: [R1]}
@@ -332,9 +336,13 @@ For a given `as_of` date (the day of the jobs report for live monthly runs; the 
 1. **Assemble inputs.** For each input, read the point-in-time series as of `as_of`. Daily and weekly series are turned into monthly values by averaging over the calendar month **(guess: average rather than month-end, to reduce noise)**. The "current month" for monthly data is the latest month published by `as_of`, which is usually the prior month.
 2. **Compute transforms** listed in the rules file (year-over-year, 3-month change, distance from 12-month or 52-week low, "inverted at any point in the past 24 months").
 3. **Evaluate rules.** Each rule returns met, not met, or no data, with its value and threshold.
-4. **Pick the raw phase.** Test phases in order Recession, Early, Late; the first whose count of met rules reaches its `needs` wins; otherwise Mid. Early is only eligible within 18 months after the last confirmed Recession, taken from `m1_state`.
+4. **Pick the raw phase.** Test phases in order Recession, Early, Late; the first whose count of met rules reaches its threshold wins; otherwise Mid. A rule whose input has no value for the month is "no data", never "not met":
+   - The threshold comes from `needs` when every rule of the phase has data, and from `needs_with_missing` (keyed by the number of rules without data) otherwise. Recession and Early drop from "2 of 4" and "3 of 4" to "2 of 3"; Late drops from "3 of 5" to "3 of 4", then "2 of 3".
+   - When the table says `unknown` (too few rules left to judge), the phase can be neither confirmed nor ruled out. Testing continues down the order, and the verdict is provisional.
+   - The verdict is also **provisional** when a phase earlier in the order fell short only because of missing rules, that is, when the missing rules, had they been met, would have reached the full `needs`. Otherwise the missing data could not have changed the answer, and the verdict is not provisional.
+   - The same thresholds define the backtest run "without the ISM rules" (R4 and E1 treated as no data), so that run needs no separate rules. Early is only eligible within 18 months after the last confirmed Recession, taken from `m1_state`.
 5. **Compute the regime** (6.6).
-6. **Apply persistence** (6.5) to get the confirmed phase.
+6. **Apply persistence** (6.5) to get the confirmed phase. A provisional run can start or extend a candidate but cannot complete a confirmation; the candidate waits for a run with full data. The Sahm exit (R1) is unaffected, since R1 needs only its own input.
 7. **Write** the verdict record and the `m1_state` row; evaluate alert rules (6.7); request the Claude note (5).
 8. **Confidence** is reported as "rules met of rules in the confirmed phase", plus months in the confirmed phase. For Mid, which has no rules, confidence shows how far the nearest other phase is from its threshold, for example "Mid; Late 2 of 5, needs 3" **(guess: this reads better than a blank)**.
 
@@ -385,7 +393,7 @@ The classifier doc's five events are the only alerts. Each fires on a transition
 Order follows the classifier doc's headline description. Built with Streamlit and Plotly.
 
 1. **Status strip:** data freshness ("FRED updated 06:31 today"), any open data-check warnings, any unacknowledged alert banner, and the ISM entry reminder when due.
-2. **Headline:** large type, for example "Late cycle · On hold", with "4 of 5 rules · 7 months in phase" beneath, and the Claude note under that. Beside it, one line for the shadow variant: "Backtested version agrees" in grey, or "Backtested version says Mid" in amber when the two differ (6.9).
+2. **Headline:** large type, for example "Late cycle · On hold", with "4 of 5 rules · 7 months in phase" beneath, and the Claude note under that. A provisional verdict carries an amber "Provisional: ISM PMI not entered" tag naming the missing inputs. Beside it, one line for the shadow variant: "Backtested version agrees" in grey, or "Backtested version says Mid" in amber when the two differ (6.9).
 3. **Rule checklist:** one row per rule of the confirmed phase and of the nearest competing phase: rule text, current value, threshold, met (green) or not (grey), or no data (amber). A toggle shows all 13 rules.
 4. **Phase history strip:** a horizontal band of confirmed phases by month since the start of stored history, with NBER recessions shaded. Before the backtest exists, the strip starts at the first live run.
 5. **Indicator cards:** one per series in 6.1, grouped as in the spec (growth, labor, inflation, rates, liquidity and credit, other). Each card shows the latest value and date, change, 20-year percentile, and a 5-year sparkline; clicking opens the full chart with NBER shading and the rule threshold drawn as a line where one applies.
@@ -422,9 +430,9 @@ The backtest is a later phase, but the design makes it cheap:
 | Ingestion | Vintage handling: a recorded response with two vintages of the same month produces two rows with the right `realtime_start` dates, and a value is never stamped with the fetch date; parsing of recorded FRED responses (fixtures saved from real calls, including `.` missing values and revisions); retry and rate limiter behavior with a fake clock; partial failure marks the run `partial` and keeps other series |
 | Transforms | Each transform against hand-computed values on short synthetic series (year-over-year, 3-month change, distance from 52-week low, "inverted within 24 months") |
 | Rules | One test per rule at, just above and just below its threshold; `no data` handling; `any`/`all` composition |
-| Phase selection | Order (Recession wins over Late when both qualify), Early only within 18 months of a Recession, Mid default |
+| Phase selection | Order (Recession wins over Late when both qualify), Early only within 18 months of a Recession, Mid default; each `needs_with_missing` entry, `unknown` falling through as provisional, and a missing rule that could not have changed the answer leaving the verdict non-provisional |
 | Backtest calendar | `m1_run_calendar` picks the first `PAYEMS` vintage holding the prior month, falls back to the first Friday only where no vintage exists, and the backtest's data for a month matches what a live run on that date would see |
-| Persistence | Table in 6.5 as cases, including the Sahm immediate exit and a missed month |
+| Persistence | Table in 6.5 as cases, including the Sahm immediate exit, a missed month, and a provisional run that cannot complete a confirmation |
 | Regime | Fed-action cases, market-path override when they disagree |
 | Variants | One live run writes a primary and a shadow verdict; the swap uses the substitute series and rescaled thresholds; only primary raises alerts or requests a note; a phase disagreement shows on the page but fires nothing |
 | Alerts | Each rule fires once on its transition, not while the condition holds, and re-arms as specified; backtest runs never deliver |
