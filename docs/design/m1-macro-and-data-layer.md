@@ -13,7 +13,7 @@ Related docs: [spec](../spec.md), [classifier rules](../macro-cycle-classifier.m
 - **Persistence and alerts are a small state machine** stored in the database: a candidate phase must hold for 2 monthly runs to be confirmed, Sahm triggers Recession at once, and the five alert rules fire only on transitions.
 - **Claude writes one short paragraph per monthly run** explaining what changed (Claude API, as Troy decided). The verdict itself is always rule-based; the paragraph never changes it.
 - **Two findings change the classifier doc** (section 9): FRED now keeps only 3 years of the ICE BofA high-yield spread, and ISM PMI history is not freely downloadable. Both break the 1970-onward backtest as written, and both have substitutes.
-- **Two classifier variants run side by side** (section 6.9): the *primary* variant uses the live inputs and drives the headline; the *shadow* variant swaps in the substitutes and is the one the backtest validates. Every monthly run writes both, and the dashboard flags when they disagree, so the untested live thresholds are always checked against a backtested twin.
+- **Two classifier variants run side by side** (section 6.9): the *primary* variant uses the live inputs and drives the headline; the *shadow* variant swaps in the substitutes and is the one the backtest validates. Once the Phase 2 backtest has fitted the shadow's thresholds, every monthly run writes both and the dashboard flags when they disagree, so the untested live thresholds are checked against a backtested twin. Until then only the primary runs.
 
 ## 2. Scope
 
@@ -130,7 +130,9 @@ Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, rea
 | `verdict_id` | VARCHAR PK | ULID |
 | `module` | VARCHAR | `m1` |
 | `as_of` | DATE | Data cut-off the run used |
-| `run_kind` | VARCHAR | `monthly`, `weekly_check`, `backtest` |
+| `run_kind` | VARCHAR | `monthly`, `weekly_check`, `seed` (6.5.1), `backtest` |
+| `run_month` | DATE | First day of the jobs-report month the run belongs to; null for weekly checks (6.5.2) |
+| `superseded_by` | VARCHAR | `verdict_id` of the redo that replaced this verdict; null for the official one. One official row per `module`, `run_kind`, `variant`, `run_month` |
 | `variant` | VARCHAR | `primary` (live inputs) or `shadow` (substitute inputs), section 6.9; null for modules without variants |
 | `headline` | VARCHAR | "Late cycle, On hold" |
 | `label` | JSON | Machine-readable: `{"phase":"late","regime":"on_hold"}` |
@@ -141,9 +143,9 @@ Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, rea
 | `config_hash` | VARCHAR | Hash of the rules YAML used, so old verdicts stay explainable after a threshold change |
 | `created_at` | TIMESTAMP | |
 
-**`m1_state`**: the classifier's persistence state, one row per monthly run and variant (section 6.5): `as_of`, `variant`, `raw_phase`, `candidate_phase`, `candidate_count`, `confirmed_phase`, `confirmed_since`, `regime`, `regime_since`, `run_kind`.
+**`m1_state`**: the classifier's persistence state, one row per monthly run and variant (section 6.5): `run_month`, `as_of`, `variant`, `verdict_id`, `superseded` (boolean; one official row per `run_month` and variant, 6.5.2), `raw_phase`, `candidate_phase`, `candidate_count`, `confirmed_phase`, `confirmed_since`, `regime`, `regime_since`, `run_kind`.
 
-**`alerts`**: `alert_id`, `rule_id`, `fired_at`, `as_of`, `before` (JSON), `after` (JSON), `message`, `m5_impact` (text), `delivered_via`, `delivered_at`, `acknowledged_at`.
+**`alerts`**: `alert_id`, `rule_id`, `run_month`, `verdict_id`, `fired_at`, `as_of`, `before` (JSON), `after` (JSON), `message`, `m5_impact` (text), `delivered_via`, `delivered_at`, `acknowledged_at`, `retracted_at`, `retracted_reason`. At most one alert per `rule_id` and `run_month` for monthly rules (6.5.2).
 
 **Shared foundation tables** (columns fixed now, filled by later phases):
 
@@ -184,7 +186,7 @@ All times US Eastern. Scheduled with cron on Troy's machine for now (build plan 
 | --- | --- | --- |
 | Daily 06:30 | `fred_nightly`, then data checks | FRED has the prior day's rates and spreads by then **(guess)**; also picks up any release from the day before |
 | Thursday 10:00 | `m1` weekly check | Initial claims publish Thursday 08:30 ET; checks claims, spreads and the curve for early warnings and alert rules 3 to 5 |
-| First Friday of the month, 10:00, and again the following Monday 06:45 | `m1` monthly run | The jobs report publishes 08:30 ET on most first Fridays. The Monday rerun catches anything FRED posted late. Only the first successful monthly run in a calendar month counts for persistence |
+| First Friday of the month, 10:00, and again the following Monday 06:45 | `m1` monthly run | The jobs report publishes 08:30 ET on most first Fridays. The Monday rerun runs only if Friday's verdict was provisional, Friday's run failed, or an input has a new vintage since; it replaces Friday's verdict as described in 6.5.2 |
 | After ISM release (first business day, 10:00 ET) | Reminder on the dashboard to enter the PMI | ISM is manual (section 6.2) |
 | Sunday 07:00 | `fred_metadata`, `universe_weekly` | Low priority |
 
@@ -272,8 +274,8 @@ ISM publishes the manufacturing PMI on the first business day of each month in a
 
 - The dashboard shows an "Enter ISM PMI" box from the release day until a value is entered, with the month pre-filled. CLI entry is the alternative.
 - Validation: value between 25 and 75, month not already entered (a correction replaces it and keeps the old row closed, as with any revision).
-- Until a month's PMI is entered, rules R4 and E1 show "no data" and the thresholds in 6.4 apply, so the verdict is provisional where it matters. When the value is entered (with its official release date as `realtime_start`, so it was legitimately known on the run date), the monthly run for that month is redone and replaces the provisional verdict.
-- **Initial history:** the live rules need at least 4 months (E1 looks back 3 months). Troy types in the last 12 months once from ISM's monthly reports **(guess: about 10 minutes)**.
+- Until a month's PMI is entered, rules R4 and E1 show "no data" and the thresholds in 6.4 apply, so the verdict is provisional where it matters. When the value is entered (with its official release date as `realtime_start`, so it was legitimately known on the run date), the latest month's run is redone and replaces the provisional verdict (6.5.2).
+- **Initial history:** the live rules need at least 4 months (E1 looks back 3 months). Troy types in the last 27 months once from ISM's monthly reports, so the first-run seed (6.5.1) has ISM values for all 24 replayed months **(guess: about 20 minutes)**.
 
 ### 6.3 Rules configuration
 
@@ -325,7 +327,7 @@ The classifier doc's prose allows more than one reading for three rules. The des
 
 #### 6.3.4 The rules file
 
-The complete file. `variants` is unchanged from section 6.9.
+The complete file. `variants` follows section 6.9.
 
 ```yaml
 version: 0.2
@@ -440,6 +442,7 @@ alerts:                        # section 6.7
 variants:                      # section 6.9
   primary: {}
   shadow:
+    enabled: false             # until Phase 2 fits the rescaled thresholds (6.9)
     swap:
       hy_oas: {series: baa_10y, thresholds: rescaled}      # R3, E4, L5
       ism_mfg: {series: cfnai, thresholds: rescaled}       # R4, E1
@@ -466,7 +469,7 @@ For a given `as_of` date (the day of the jobs report for live monthly runs; the 
 7. **Write** the verdict record and the `m1_state` row; evaluate alert rules (6.7); request the Claude note (5).
 8. **Confidence** is reported as "rules met of rules in the confirmed phase", plus months in the confirmed phase. For Mid, which has no rules, confidence shows how far the nearest other phase is from its threshold, for example "Mid; Late 2 of 5, needs 3" **(guess: this reads better than a blank)**.
 
-Live monthly runs do steps 1 to 7 once per variant (6.9); only the primary variant raises alerts and gets a Claude note.
+Live monthly runs do steps 1 to 7 once per enabled variant (6.9; until Phase 2 that is primary only); only the primary variant raises alerts and gets a Claude note.
 
 The weekly check runs steps 1 to 4 on the latest data and stores a `weekly_check` verdict. It can raise alerts 3 to 5 and show "early warning: Recession rules 1 of 4 met" on the page, but it never changes `m1_state` (the classifier doc: a weekly check cannot change the phase on its own).
 
@@ -483,6 +486,32 @@ State kept in `m1_state` after each monthly run:
 | A monthly run is missed | Count does not advance; "2 runs in a row" means 2 consecutive calendar months with a run |
 
 Months in phase counts from `confirmed_since`. The classifier doc's open question (should Late need 3 runs?) is a single config value, `confirm_runs`, which can become per-phase later without schema change.
+
+#### 6.5.1 First run: seeding the state
+
+Persistence needs a previous month, and a classifier started cold would show no confirmed phase for two months. So the first `desk run m1` on an empty `m1_state` (or `desk seed m1` on demand) first replays the past 24 monthly slots:
+
+- Run dates come from `m1_run_calendar` (section 7), and inputs are read point-in-time from the `alfred_backfill` load, so each replayed month sees only what was known on its jobs-report day.
+- The first replayed month has no history, so its confirmed phase is its raw phase and the last Recession is taken as more than 18 months ago (correct today: the last NBER recession ended in 2020). 24 months is enough for that assumption to wash out and covers Early's 18-month window **(guess)**.
+- Replayed rows are written with `run_kind = seed`: verdicts and `m1_state`, but no alerts and no Claude notes. The phase history strip shows them, marked "replayed".
+- The ISM rules need values for the replayed months, so the initial ISM entry (6.2) covers 27 months: 24 seeded months plus E1's 3-month lookback. Without them, every replayed month would be provisional and could never complete a confirmation.
+- When the Phase 2 backtest runs, its own `m1_state_backtest` is separate; the seed rows stay as the live history's starting point.
+
+#### 6.5.2 Redoing a monthly run
+
+A month can be computed more than once: the Monday rerun after a late FRED posting, an ISM value entered after the jobs report, or a manual redo after a fix. The rules:
+
+- **One official verdict per month.** Each monthly run belongs to a `run_month` (the calendar month of its jobs report, stored as the first of the month). For each `run_month` and variant there is exactly one official verdict and one official `m1_state` row. A redo writes new rows and sets `superseded_by` on the old ones, which stay for the audit trail.
+- **A redo starts from the previous month's official state**, never from the row it replaces. So redoing a month any number of times gives the same result as running it once with the same data, and a candidate count cannot be advanced twice in one month.
+- **Only the latest month can be redone.** Once the next month's run has happened, a month is frozen: it records what the desk knew and said at the time, and later months were built on it. A correction to an older month shows up through the normal revision data in the next run, not by rewriting history.
+- **When a redo happens:**
+  - *Monday rerun:* runs only if Friday's verdict was provisional, Friday's run failed, or a classifier input has a new vintage since Friday. Otherwise it is skipped.
+  - *ISM entered late:* redoes the month at once. ISM normally publishes on the first business day, before the jobs report, so this is the rare case.
+  - *Manual:* `desk run m1 --redo` redoes the latest month.
+- **The redo's `as_of` is the redo date,** so it uses everything known by then, including the late value that caused it.
+- **Alerts from a replaced verdict.** Alerts are keyed by (`rule_id`, `run_month`), so a redo that reaches the same alert does not fire it again. If the redo no longer supports an alert the replaced verdict fired, the alert gets `retracted_at` and the banner changes to "Retracted after rerun on (date)"; the retraction goes through the same delivery path as the alert. If the redo produces a new alert, it fires then. In practice this is rare: a provisional verdict cannot complete a phase change (6.4), so alert 1 is almost never fired by a verdict that later gets redone; R1 and alert 3 depend only on the Sahm series.
+- **The Claude note** is regenerated for the new official verdict.
+- **Weekly checks** always read the latest official state, so they need no change.
 
 ### 6.6 Rate regime
 
@@ -513,9 +542,9 @@ The classifier doc's five events are the only alerts. Each fires on a transition
 Order follows the classifier doc's headline description. Built with Streamlit and Plotly.
 
 1. **Status strip:** data freshness ("FRED updated 06:31 today"), any open data-check warnings, any unacknowledged alert banner, and the ISM entry reminder when due.
-2. **Headline:** large type, for example "Late cycle · On hold", with "4 of 5 rules · 7 months in phase" beneath, and the Claude note under that. A provisional verdict carries an amber "Provisional: ISM PMI not entered" tag naming the missing inputs. Beside it, one line for the shadow variant: "Backtested version agrees" in grey, or "Backtested version says Mid" in amber when the two differ (6.9).
+2. **Headline:** large type, for example "Late cycle · On hold", with "4 of 5 rules · 7 months in phase" beneath, and the Claude note under that. A provisional verdict carries an amber "Provisional: ISM PMI not entered" tag naming the missing inputs. Beside it, one line for the shadow variant: "Backtested version agrees" in grey, or "Backtested version says Mid" in amber when the two differ (6.9). Until the shadow is enabled after Phase 2, the line reads "Backtested version: after Phase 2" in grey.
 3. **Rule checklist:** one row per rule of the confirmed phase and of the nearest competing phase: rule text, current value, threshold, met (green) or not (grey), or no data (amber). A toggle shows all 13 rules.
-4. **Phase history strip:** a horizontal band of confirmed phases by month since the start of stored history, with NBER recessions shaded. Before the backtest exists, the strip starts at the first live run.
+4. **Phase history strip:** a horizontal band of confirmed phases by month since the start of stored history, with NBER recessions shaded. Before the backtest exists, the strip starts at the first seeded month (6.5.1), with seeded months marked "replayed".
 5. **Indicator cards:** one per series in 6.1, grouped as in the spec (growth, labor, inflation, rates, liquidity and credit, other). Each card shows the latest value and date, change, 20-year percentile, and a 5-year sparkline; clicking opens the full chart with NBER shading and the rule threshold drawn as a line where one applies.
 6. **Weekly early-warning box:** the latest weekly check's Recession rule count and anything that moved since the monthly run.
 
@@ -523,11 +552,12 @@ The page reads only from the store, through short cached connections (4.1), so i
 
 ### 6.9 Primary and shadow variants
 
-Troy decided the live classifier keeps the original inputs (high-yield spread, ISM PMI) while the 1970 backtest uses substitutes. That leaves the live thresholds untested, because the backtest validates a different set of inputs. The bridge is to run both, always:
+Troy decided the live classifier keeps the original inputs (high-yield spread, ISM PMI) while the 1970 backtest uses substitutes. That leaves the live thresholds untested, because the backtest validates a different set of inputs. The bridge is to run both once the shadow has calibrated thresholds:
 
 - **Primary** uses the inputs in the classifier doc and drives the headline, persistence, alerts and the Claude note. Nothing about Troy's decision changes.
 - **Shadow** is the same rules file with the substitute inputs swapped in (`variants.shadow.swap` in 6.3) and their rescaled thresholds. It is exactly the classifier the Phase 2 backtest validates, so it carries a track record back to 1970.
-- Each live monthly run writes one verdict and one `m1_state` row per variant. Shadow persistence is tracked separately, so its confirmed phase is a true replay of the backtested logic.
+- **Off until Phase 2.** The shadow's rescaled thresholds only exist once the Phase 2 backtest has fitted them, and the mapping from ISM-style rules to CFNAI is part of that work. Until then `variants.shadow.enabled` is `false`, monthly runs write the primary verdict only, and the dashboard shows the grey placeholder line (6.8). Phase 2 adds the shadow thresholds to the YAML under their own keys (for example `shadow.R3.level`) and to the classifier doc's Thresholds table, so the parity test covers them, then sets `enabled: true`. The swap mapping in 6.3 is already in place.
+- Once enabled, each live monthly run writes one verdict and one `m1_state` row per variant. Shadow persistence is tracked separately, so its confirmed phase is a true replay of the backtested logic.
 - **Disagreement:** when the confirmed phases differ, the dashboard shows the amber line in 6.8 and the verdict evidence lists which swapped rules differ. A disagreement never fires an alert; it is a prompt to look, not a signal.
 - **Calibrating the primary thresholds:** the overlap months, when both inputs exist (FRED's 3 years of high-yield history plus everything the desk stores from now on, and every ISM month Troy enters), are compared rule by rule in the backtest report. If the high-yield or ISM rules disagree with their substitutes more than about one month in five **(guess)**, the primary thresholds get revisited in a PR.
 - **Exit:** if the overlap shows the substitutes are as good, switching the headline to the shadow variant is one config line. That is Troy's call, not automatic.
@@ -553,8 +583,10 @@ The backtest is a later phase, but the design makes it cheap:
 | Phase selection | Order (Recession wins over Late when both qualify), Early only within 18 months of a Recession, Mid default; each `needs_with_missing` entry, `unknown` falling through as provisional, and a missing rule that could not have changed the answer leaving the verdict non-provisional |
 | Backtest calendar | `m1_run_calendar` picks the first `PAYEMS` vintage holding the prior month, falls back to the first Friday only where no vintage exists, and the backtest's data for a month matches what a live run on that date would see |
 | Persistence | Table in 6.5 as cases, including the Sahm immediate exit, a missed month, and a provisional run that cannot complete a confirmation |
+| First run | On an empty `m1_state`, the first run seeds 24 months as `seed` rows with no alerts or notes, then writes the current month; the headline shows a confirmed phase on day one; a second run does not seed again |
+| Redo | Redoing the latest month twice gives the same official verdict and state as once; the candidate count advances at most once per month; an older month cannot be redone; the Monday rerun is skipped when Friday was complete and nothing new arrived; an alert reached again is not refired; an alert the redo no longer supports is retracted |
 | Regime | Fed-action cases, market-path override when they disagree |
-| Variants | One live run writes a primary and a shadow verdict; the swap uses the substitute series and rescaled thresholds; only primary raises alerts or requests a note; a phase disagreement shows on the page but fires nothing |
+| Variants | With `shadow.enabled: false`, a run writes only the primary verdict and the page shows the placeholder line; with a fixture that enables it, one live run writes a primary and a shadow verdict; the swap uses the substitute series and rescaled thresholds; only primary raises alerts or requests a note; a phase disagreement shows on the page but fires nothing |
 | Alerts | Each rule fires once on its transition, not while the condition holds, and re-arms as specified; backtest runs never deliver |
 | Config parity | The YAML's `thresholds` map equals the Thresholds table in `docs/macro-cycle-classifier.md` key for key and value for value; every key a rule, regime, persistence or alert entry names exists in the map; every map key is named at least once; no rule contains a literal number. The prose rule lines are not parsed |
 | Golden months | Five or six historical months with known inputs (for example a month inside 2008 and one in mid-2019) produce the expected raw phase; inputs are stored as fixtures so the test needs no network **(guess: which months; chosen when implementing)** |
@@ -586,4 +618,4 @@ Checked on 2026-12-10. **Troy approved the substitutes below on 2026-12-10**, an
 
 ## 11. Guesses in this design
 
-FRED's morning availability time; the 60-second writer retry being enough; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s, including payrolls vintages for the run calendar; golden test months; time for Troy to enter 12 months of PMI.
+FRED's morning availability time; the 60-second writer retry being enough; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s, including payrolls vintages for the run calendar; golden test months; time for Troy to enter 27 months of PMI; 24 months being enough for the first-run seed to wash out its starting assumption.
