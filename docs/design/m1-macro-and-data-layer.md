@@ -73,7 +73,7 @@ Every stored value carries three dates, so any past run can be replayed with onl
 
 - A revision does not overwrite anything. The old row gets its `realtime_end` closed, and a new row starts.
 - "Latest" queries use `realtime_end = '9999-12-31'`. "As of date D" queries use `realtime_start <= D AND realtime_end >= D`. Both live in one helper in `store/` so no engine writes this SQL by hand.
-- For the live nightly pull, `realtime_start` is the date FRED reports for the observation (FRED's `realtime_start` field). For ALFRED backfills, it is the vintage date.
+- `realtime_start` always comes from FRED's vintage dates, for the nightly pull and the backfill alike. A plain `series/observations` call does not give release dates: with no real-time parameters FRED treats the request as "as of today" and stamps every value with today's date. So every FRED job asks for vintages explicitly (4.4), and `realtime_start` is the vintage date on which FRED first showed that value. For most series this is the official release day; where FRED posted late, it is the posting day, which is the conservative choice for point-in-time replay.
 - Manually entered values (ISM) use the official release date as `realtime_start`, not the entry date, and record the entry date separately.
 
 ### 4.3 Schemas
@@ -154,10 +154,11 @@ Primary key `(series_key, obs_date, realtime_start)`. Index on `(series_key, rea
 
 Every job follows the same contract, so adding a source means writing one fetch-and-parse module:
 
-1. **Plan**: read the series catalog and the last stored `realtime_start` per series; request only what is new (FRED's `observation_start` set a few periods back to catch revisions **(guess: 24 months back for monthly series, 13 weeks for weekly, 10 days for daily)**).
+1. **Plan**: read the series catalog and the last stored vintage date per series, then ask FRED's `series/vintagedates` endpoint for any vintage dates after it. A series with no new vintage is skipped, which also removes the need for guessed revision lookback windows.
 2. **Fetch**: HTTP with a timeout, 3 retries with exponential backoff, and a client-side rate limiter. FRED allows 120 requests per minute per key ([rate-limit profile](https://apis.io/rate-limits/fred/fred-rate-limits/), not confirmed on a FRED-published page); the limiter is set to 60 per minute to leave headroom.
 3. **Land**: write the raw response to `data/raw/`.
-4. **Parse and upsert**: turn the response into `observations` rows; close `realtime_end` on any value that changed. The upsert is idempotent: running the same job twice adds nothing.
+   For FRED this means `series/observations` with `vintage_dates` set to the new vintage dates (up to 2,000 per JSON request) and `output_type=2`, so each value arrives tagged with the vintage it belongs to. The nightly pull and `alfred_backfill` are the same code with a different date range, so there is one ingest path.
+4. **Parse and upsert**: turn each vintage into `observations` rows, oldest vintage first. A value that is new or differs from the current row opens a row with `realtime_start` = that vintage date and closes the previous row's `realtime_end` at the day before. The upsert is idempotent: running the same job twice adds nothing.
 5. **Check**: run the data checks (4.7) for the touched series.
 6. **Record**: write the `ingest_runs` row. A failure on one series marks the run `partial` and carries on with the others.
 
@@ -167,9 +168,9 @@ Secrets: the FRED API key and the Anthropic credentials come from environment va
 
 | Job | Source | What it does |
 | --- | --- | --- |
-| `fred_nightly` | FRED API `series/observations` | Pulls new and revised observations for every catalog series |
+| `fred_nightly` | FRED API `series/vintagedates`, then `series/observations` with `vintage_dates` | Pulls every new vintage (new and revised observations) for every catalog series, with real release dates |
 | `fred_metadata` | FRED API `series` | Refreshes titles, units, last-updated dates weekly; flags discontinued series |
-| `alfred_backfill` | FRED API with `realtime_start`/`realtime_end` or `vintage_dates`, `output_type=2` | One-off (and rerunnable) load of full vintage history for the backtest. Up to 2,000 vintage dates per JSON request ([FRED docs](https://fred.stlouisfed.org/docs/api/fred/series_observations.html)) |
+| `alfred_backfill` | Same calls as `fred_nightly`, over all vintage dates since the series began | One-off (and rerunnable) load of full vintage history for the backtest and for the first live load. Up to 2,000 vintage dates per JSON request ([FRED docs](https://fred.stlouisfed.org/docs/api/fred/series_observations.html)) |
 | `manual_ism` | Dashboard form or `desk enter ism 2026-11 48.2 --released 2026-12-01` | Records ISM manufacturing PMI (section 6.2) |
 | `universe_weekly` | SEC `company_tickers.json` plus the member list source | Phase 0 shared table; source choice deferred to the M3 design |
 | `edgar_nightly` | SEC `companyfacts.zip` | Phase 0 shared table; detailed in the M7 design |
@@ -263,7 +264,7 @@ The classifier's nine inputs first, then the dashboard-only series the spec list
 | Other | Dollar index (`DTWEXBGS`), WTI oil (`DCOILWTICO`), corporate profits (`CP`) |
 | Reference | NBER recession indicator (`USREC`) for chart shading and the backtest |
 
-About 30 series in total, so the nightly pull is about 30 requests, well under the rate limit.
+About 30 series in total, so the nightly pull is about 30 vintage-date requests plus one observations request for each series that has a new vintage, well under the rate limit.
 
 ### 6.2 ISM PMI manual entry
 
@@ -416,7 +417,7 @@ The backtest is a later phase, but the design makes it cheap:
 | Layer | Tests |
 | --- | --- |
 | Point-in-time store | A job can write while the dashboard process has served a page (no connection left open); the writer waits and then fails cleanly if a reader holds the file; revision handling (a changed value closes the old row and opens a new one), idempotent reruns, "as of" queries return the value known on that date and not a later revision |
-| Ingestion | Parsing of recorded FRED responses (fixtures saved from real calls, including `.` missing values and revisions); retry and rate limiter behavior with a fake clock; partial failure marks the run `partial` and keeps other series |
+| Ingestion | Vintage handling: a recorded response with two vintages of the same month produces two rows with the right `realtime_start` dates, and a value is never stamped with the fetch date; parsing of recorded FRED responses (fixtures saved from real calls, including `.` missing values and revisions); retry and rate limiter behavior with a fake clock; partial failure marks the run `partial` and keeps other series |
 | Transforms | Each transform against hand-computed values on short synthetic series (year-over-year, 3-month change, distance from 52-week low, "inverted within 24 months") |
 | Rules | One test per rule at, just above and just below its threshold; `no data` handling; `any`/`all` composition |
 | Phase selection | Order (Recession wins over Late when both qualify), Early only within 18 months of a Recession, Mid default |
@@ -454,4 +455,4 @@ Checked on 2026-12-10. **Troy approved the substitutes below on 2026-12-10**, an
 
 ## 11. Guesses in this design
 
-Revision lookback windows for the nightly pull; FRED's morning availability time; the 60-second writer retry being enough; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s; golden test months; time for Troy to enter 12 months of PMI.
+FRED's morning availability time; the 60-second writer retry being enough; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s; golden test months; time for Troy to enter 12 months of PMI.
