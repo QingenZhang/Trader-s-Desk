@@ -52,7 +52,12 @@ data/                      # git-ignored: desk.duckdb, raw/ landing files, logs/
 
 ### 4.1 Storage
 
-- **DuckDB file** `data/desk.duckdb` holds every table below. One writer at a time: jobs run sequentially under one scheduler, and the dashboard opens the file read-only. **(guess)** DuckDB's single-writer rule will not bite at this scale; if the dashboard ever needs to write (for example the ISM entry box), it writes through a short-lived read-write connection while no job is running, guarded by a lock file.
+- **DuckDB file** `data/desk.duckdb` holds every table below. DuckDB allows either one process with a read-write connection or several processes with read-only connections, but not both at the same time. A dashboard that keeps a read-only connection open would therefore block every scheduled job from writing. The rules that follow from this:
+  - **No long-lived connections.** Every process, the dashboard included, opens a connection for one unit of work and closes it. One helper in `store/` (`with store.read():` / `with store.write():`) is the only way to get a connection.
+  - **Dashboard reads are short and cached.** Each page load opens a read-only connection, runs its queries, closes it, and caches the results in Streamlit (`st.cache_data`) keyed by the latest `ingest_run_id`, so most page views never touch the file.
+  - **Writers wait briefly.** `store.write()` takes a lock file (`data/desk.lock`) and retries the open for up to 60 seconds if a reader holds the file, then fails the job with a clear message. Jobs already run one after another from `desk nightly`, so writers never compete with each other.
+  - **Dashboard writes** (the ISM entry box) go through the same `store.write()` helper, so they wait for a running job instead of colliding with it.
+  - If contention ever shows up in practice, the fallback is for jobs to write to `desk.duckdb` and copy it to `desk_read.duckdb` at the end of each run, with the dashboard reading only the copy.
 - **Raw landing files**: each fetch also saves the raw API response under `data/raw/<source>/<yyyy-mm-dd>/` (JSON or CSV, gzip). That makes a bad parse fixable without refetching, and keeps an audit trail. Old raw files can be pruned after 90 days **(guess)**.
 - **Parquet** is used only for large bulk sources later (EDGAR company facts, daily prices for 500 names), queried by DuckDB in place. M1 needs none.
 
@@ -385,7 +390,7 @@ Order follows the classifier doc's headline description. Built with Streamlit an
 5. **Indicator cards:** one per series in 6.1, grouped as in the spec (growth, labor, inflation, rates, liquidity and credit, other). Each card shows the latest value and date, change, 20-year percentile, and a 5-year sparkline; clicking opens the full chart with NBER shading and the rule threshold drawn as a line where one applies.
 6. **Weekly early-warning box:** the latest weekly check's Recession rule count and anything that moved since the monthly run.
 
-The page reads only from the store, so it loads instantly and shows the last good state when a job fails. M2's half (Fear & Greed placeholder, valuation) sits below it in the Phase 1 build.
+The page reads only from the store, through short cached connections (4.1), so it loads instantly and shows the last good state when a job fails. M2's half (Fear & Greed placeholder, valuation) sits below it in the Phase 1 build.
 
 ### 6.9 Primary and shadow variants
 
@@ -410,7 +415,7 @@ The backtest is a later phase, but the design makes it cheap:
 
 | Layer | Tests |
 | --- | --- |
-| Point-in-time store | Revision handling (a changed value closes the old row and opens a new one), idempotent reruns, "as of" queries return the value known on that date and not a later revision |
+| Point-in-time store | A job can write while the dashboard process has served a page (no connection left open); the writer waits and then fails cleanly if a reader holds the file; revision handling (a changed value closes the old row and opens a new one), idempotent reruns, "as of" queries return the value known on that date and not a later revision |
 | Ingestion | Parsing of recorded FRED responses (fixtures saved from real calls, including `.` missing values and revisions); retry and rate limiter behavior with a fake clock; partial failure marks the run `partial` and keeps other series |
 | Transforms | Each transform against hand-computed values on short synthetic series (year-over-year, 3-month change, distance from 52-week low, "inverted within 24 months") |
 | Rules | One test per rule at, just above and just below its threshold; `no data` handling; `any`/`all` composition |
@@ -449,4 +454,4 @@ Checked on 2026-12-10. **Troy approved the substitutes below on 2026-12-10**, an
 
 ## 11. Guesses in this design
 
-Revision lookback windows for the nightly pull; FRED's morning availability time; DuckDB single-writer being a non-issue; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s; golden test months; time for Troy to enter 12 months of PMI.
+Revision lookback windows for the nightly pull; FRED's morning availability time; the 60-second writer retry being enough; raw-file retention; jump-check threshold; 20-year default lookback; Claude note cost; FRED IDs not marked verified; `T10Y3M` and `CFNAI` start dates; ISM bulk history not being free; monthly averaging of daily inputs; Mid-phase confidence wording; regime proxy threshold and no regime persistence; alert 3 re-arm level and alert 5 measurement window; ALFRED vintage coverage before the 1990s; golden test months; time for Troy to enter 12 months of PMI.
