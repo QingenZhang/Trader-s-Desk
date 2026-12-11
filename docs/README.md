@@ -9,7 +9,7 @@ These Markdown files are the source of truth for the design. Change them through
 | [investor-profile-weights.md](investor-profile-weights.md) | Numbers for the three investor profiles |
 | [build-plan.md](build-plan.md) | Stack, architecture and the seven build phases |
 
-Per-module design docs go in [design/](design/), one per module, in build order. First: [M1 Macro and data layer](design/m1-macro-and-data-layer.md).
+Per-module design docs go in [design/](design/), one per module, in build order. First: [M1 Macro and data layer](design/m1-macro-and-data-layer.md). [M5 Portfolio constructor](design/m5-portfolio-constructor.md) is designed ahead of M2 to M4 (build order unchanged), with its inputs from those modules written as proposed interfaces for their designs to confirm.
 
 Visual demos live in [demo/](demo/). The [M1 Macro page preview](demo/m1-macro-preview.html) is a static mockup with dummy numbers of the page in section 6.8 of the M1 design (open the HTML file in a browser, or see the [screenshot](demo/m1-macro-preview.png)).
 
