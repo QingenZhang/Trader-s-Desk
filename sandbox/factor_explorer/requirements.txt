@@ -1,0 +1,9 @@
+streamlit>=1.40
+pandas>=2.2
+numpy>=1.26
+statsmodels>=0.14
+plotly>=5.20
+duckdb>=1.1
+requests>=2.31
+yfinance>=0.2.50
+lxml>=5.0
