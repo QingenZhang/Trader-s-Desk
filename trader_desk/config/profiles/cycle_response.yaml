@@ -1,0 +1,20 @@
+# Machine copy of the "Response to the macro cycle" table in
+# docs/investor-profile-weights.md. Used by M1 alerts to say what M5 would
+# change (design 6.7) until M5 exists. tests/test_config_parity.py keeps it in
+# step with the doc.
+early:
+  Aggressive growth: Theme sleeve +5 points; cash at minimum
+  Balanced: Core +5 points from defensive; cash at minimum
+  Conservative: Core +5 points from defensive
+mid:
+  Aggressive growth: Base mix
+  Balanced: Base mix
+  Conservative: Base mix
+late:
+  Aggressive growth: 10 points from theme to core
+  Balanced: 10 points to defensive
+  Conservative: 15 points to defensive; cash to top of range
+recession:
+  Aggressive growth: 15 points from theme to core and defensive; cash to top of range
+  Balanced: 15 points to defensive; cash to top of range
+  Conservative: 20 points to defensive; cash to top of range

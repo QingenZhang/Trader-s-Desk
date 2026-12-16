@@ -1,0 +1,9 @@
+# desk runtime data (rebuild with `desk backfill`)
+/data/
+*.duckdb
+*.duckdb.wal
+.pytest_cache/
+*.egg-info/
+.venv/
+__pycache__/
+.cache/

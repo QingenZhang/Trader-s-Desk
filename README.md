@@ -20,3 +20,27 @@ flowchart TD
 ```
 
 See [docs/README.md](docs/README.md) for the full spec and design docs.
+
+## Running the desk (M1 Macro, Phase 0 and 1)
+
+Python 3.11 or later. From the repo root:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install --upgrade pip          # older pip cannot install a pyproject-only package in editable mode
+pip install -e ".[dev]"
+
+export FRED_API_KEY=...            # free key: https://fred.stlouisfed.org/docs/api/api_key.html
+export ANTHROPIC_API_KEY=...       # for the monthly note; or `ant auth login`. Optional: without it the note is skipped
+
+desk check --live                  # one real FRED call, to confirm the key and network
+desk backfill                      # full vintage history for every catalog series (a few minutes)
+desk enter ism 2026-11 48.2 --released 2026-12-01   # ISM PMI by hand; enter the last 27 months once
+desk run m1                        # first run seeds 24 months, then prints today's verdict
+desk dashboard                     # the Market page at http://localhost:8501
+desk export                        # one row per month: phase, rules, inputs (CSV; --format parquet, --latest, --out)
+```
+
+Scheduled jobs (`desk schedule` prints a crontab, US Eastern): `desk nightly` at 06:30, `desk run m1 --weekly` on Thursdays, `desk run m1` on the first Friday and `desk run m1 --if-needed` the Monday after. Data lives in `./data` (git-ignored; set `DESK_DATA_DIR` to move it). `desk demo-db` builds a database of synthetic numbers to try the page without any keys, and `pytest` runs the tests offline.
+
+Code map: `trader_desk/config/` holds the reviewed config (series catalog, classifier rules, settings), `store/` the DuckDB store and migrations, `ingest/` the FRED and manual-entry jobs, `engines/m1_macro/` the classifier, and `dashboard/` the Streamlit page. Behavior is described in [docs/design/m1-macro-and-data-layer.md](docs/design/m1-macro-and-data-layer.md).

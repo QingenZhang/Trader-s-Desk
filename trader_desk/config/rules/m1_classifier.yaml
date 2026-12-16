@@ -1,0 +1,122 @@
+# M1 cycle classifier rules: the machine copy of the Thresholds table in
+# docs/macro-cycle-classifier.md. This file is the source for the rule shapes
+# (spec 9 points here). Change a number here AND in the classifier doc in the
+# same pull request; tests/test_config_parity.py compares them key by key.
+# Rules never hold literal numbers: they name a key in `thresholds`.
+version: 0.2
+
+thresholds:                    # identical to the classifier doc's Thresholds table
+  recession.needs: 2
+  R1.level: 0.5
+  R2.pct_above_low: 20
+  R3.level: 6.0
+  R3.change_3m: 2.0
+  R4.ism_level: 45
+  R4.indpro_yoy: 0
+  early.needs: 3
+  early.window_months: 18
+  E1.ism_change_3m: 3
+  E1.ism_start_below: 50
+  E2.unrate_change_3m: 0
+  E3.curve_level: 1.0
+  E4.hy_change_3m: 0
+  late.needs: 3
+  L1.unrate_from_low: 0.3
+  L1.unrate_change_3m: 0
+  L2.core_pce_yoy: 2.5
+  L3.curve_level: 0.25
+  L3.inverted_months: 24
+  L4.hikes_total: 1.0
+  L4.hikes_window_months: 18
+  L5.hy_change_3m: 0.75
+  regime.window_months: 6
+  regime.move: 0.5
+  regime.market_path: 0.5
+  persistence.confirm_runs: 2
+  alert3.rearm_below: 0.4
+  alert4.inverted_months: 6
+  alert5.hy_widening: 1.5
+  alert5.window_trading_days: 21
+  alert5.rearm_days: 30
+
+phases:
+  recession:
+    order: 1
+    needs: recession.needs
+    needs_with_missing: {1: 2, 2: unknown}
+    rules:
+      R1: {series: sahm, transform: level, op: gte, threshold: R1.level, immediate: true}
+      R2: {series: claims_4wk, transform: pct_above_low_52w, op: gte, threshold: R2.pct_above_low}
+      R3:
+        any:
+          - {series: hy_oas, transform: level, op: gt, threshold: R3.level}
+          - {series: hy_oas, transform: change_3m, op: gte, threshold: R3.change_3m}
+      R4:
+        all:
+          - {series: ism_mfg, transform: level, op: lt, threshold: R4.ism_level}
+          - {series: indpro, transform: yoy_pct, op: lt, threshold: R4.indpro_yoy}
+
+  early:
+    order: 2
+    needs: early.needs
+    needs_with_missing: {1: 2, 2: unknown}
+    eligible_after_recession_months: early.window_months
+    rules:
+      E1:
+        all:
+          - {series: ism_mfg, transform: change_3m, op: gte, threshold: E1.ism_change_3m}
+          - {series: ism_mfg, transform: level_3m_ago, op: lt, threshold: E1.ism_start_below}
+      E2: {series: unrate, transform: change_3m, op: lte, threshold: E2.unrate_change_3m}
+      E3: {series: curve_10y3m, transform: level, op: gt, threshold: E3.curve_level}
+      E4: {series: hy_oas, transform: change_3m, op: lt, threshold: E4.hy_change_3m}
+
+  late:
+    order: 3
+    needs: late.needs
+    needs_with_missing: {1: 3, 2: 2, 3: unknown}
+    rules:
+      L1:
+        all:
+          - {series: unrate, transform: above_low_12m, op: lte, threshold: L1.unrate_from_low}
+          - {series: unrate, transform: change_3m, op: gte, threshold: L1.unrate_change_3m}
+      L2: {series: core_pce, transform: yoy_pct, op: gt, threshold: L2.core_pce_yoy}
+      L3:
+        any:
+          - {series: curve_10y3m, transform: level, op: lt, threshold: L3.curve_level}
+          - {series: curve_10y3m, transform: inverted_within, window: L3.inverted_months, op: is_true}
+      L4:
+        any:
+          - {series: fed_funds, transform: fed_action, op: eq, value: tightening}
+          - all:
+              - {series: fed_funds, transform: fed_action, op: ne, value: easing}
+              - {series: fed_funds, transform: rise_from_low, window: L4.hikes_window_months,
+                 op: gte, threshold: L4.hikes_total}
+      L5:
+        all:
+          - {series: hy_oas, transform: above_low_3m, op: gte, threshold: L5.hy_change_3m}
+          - {series: hy_oas, transform: low_3m_is_low_12m, op: is_true}
+
+  mid: {order: 4, default: true}
+
+persistence:
+  confirm_runs: persistence.confirm_runs
+  immediate_exits: [R1]
+
+regime:                        # design 6.6
+  fed_action: {series: fed_funds, window: regime.window_months, move: regime.move}
+  market_path: {proxy: ust_2y_minus_fed_funds, threshold: regime.market_path}
+
+alerts:                        # design 6.7
+  alert3: {series: sahm, fire_gte: R1.level, rearm_below: alert3.rearm_below}
+  alert4: {series: curve_10y3m, min_inverted_months: alert4.inverted_months}
+  alert5: {series: hy_oas, frequency: daily, widening: alert5.hy_widening,
+           window_trading_days: alert5.window_trading_days, rearm_days: alert5.rearm_days}
+
+variants:                      # design 6.9
+  primary: {}
+  shadow:
+    enabled: false             # until Phase 2 fits the rescaled thresholds (design 6.9)
+    swap:
+      hy_oas: {series: baa_10y, thresholds: rescaled}      # R3, E4, L5
+      ism_mfg: {series: cfnai, thresholds: rescaled}       # R4, E1
+      curve_10y3m: {series: curve_gs10_tb3ms, before: 1982-01-01}
