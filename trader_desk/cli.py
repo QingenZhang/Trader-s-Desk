@@ -183,6 +183,18 @@ def check(live: bool) -> None:
 
 
 @main.command()
+@click.option("--out", "out", type=click.Path(dir_okay=False), default=None,
+              help="Output file (default data/exports/m1_<date>.<format>).")
+@click.option("--format", "fmt", type=click.Choice(["csv", "parquet"]), default="csv")
+@click.option("--latest", is_flag=True, help="Input values at their latest vintage instead of as known at each run.")
+def export(out, fmt, latest) -> None:
+    """One row per month of official M1 verdicts: phase, rules, input values. Safe with the dashboard open."""
+    from trader_desk.export import export_m1
+    path, n = export_m1(Path(out) if out else None, fmt, latest)
+    click.echo(f"Wrote {n} months to {path}")
+
+
+@main.command()
 def schedule() -> None:
     """Print a crontab for the schedule in settings.toml (US Eastern)."""
     s = config.settings()["schedule"]

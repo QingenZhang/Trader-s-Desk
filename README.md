@@ -38,6 +38,7 @@ desk backfill                      # full vintage history for every catalog seri
 desk enter ism 2026-11 48.2 --released 2026-12-01   # ISM PMI by hand; enter the last 27 months once
 desk run m1                        # first run seeds 24 months, then prints today's verdict
 desk dashboard                     # the Market page at http://localhost:8501
+desk export                        # one row per month: phase, rules, inputs (CSV; --format parquet, --latest, --out)
 ```
 
 Scheduled jobs (`desk schedule` prints a crontab, US Eastern): `desk nightly` at 06:30, `desk run m1 --weekly` on Thursdays, `desk run m1` on the first Friday and `desk run m1 --if-needed` the Monday after. Data lives in `./data` (git-ignored; set `DESK_DATA_DIR` to move it). `desk demo-db` builds a database of synthetic numbers to try the page without any keys, and `pytest` runs the tests offline.

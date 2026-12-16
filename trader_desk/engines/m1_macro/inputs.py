@@ -68,12 +68,20 @@ def to_monthly(raw: pd.Series) -> tuple[pd.Series, pd.Period | None]:
     return s.reindex(full), present.index[-1]
 
 
+_AS_OF = "as_of"
+
+
 def build_input(con: duckdb.DuckDBPyConnection, key: str, as_of: date, frequency: str | None = None,
-                series_key: str | None = None) -> SeriesInput:
-    """`key` is the name rules use; `series_key` the stored series (they differ under a variant swap)."""
+                series_key: str | None = None, vintage: date | None | str = _AS_OF) -> SeriesInput:
+    """`key` is the name rules use; `series_key` the stored series (they differ under a variant swap).
+
+    `as_of` sets which month is evaluated; `vintage` which version of the
+    data is read: the default is the data as known on `as_of`, None the
+    latest stored values (used by `desk export --latest`, never by rules).
+    """
     stored_key = series_key or key
     freq = frequency or config.catalog()[stored_key].frequency
-    raw = series_asof(con, stored_key, as_of)
+    raw = series_asof(con, stored_key, as_of if vintage == _AS_OF else vintage)
     if freq == "d":
         values, m = monthly_from_daily(raw, as_of)
         return SeriesInput(key, freq, values, m, daily=raw.dropna())
@@ -91,6 +99,7 @@ def build_input(con: duckdb.DuckDBPyConnection, key: str, as_of: date, frequency
     return SeriesInput(key, freq, values, m)
 
 
-def build_inputs(con: duckdb.DuckDBPyConnection, keys: dict[str, str], as_of: date) -> dict[str, SeriesInput]:
+def build_inputs(con: duckdb.DuckDBPyConnection, keys: dict[str, str], as_of: date,
+                 vintage: date | None | str = _AS_OF) -> dict[str, SeriesInput]:
     """`keys` maps rule-facing names to stored series keys."""
-    return {name: build_input(con, name, as_of, series_key=stored) for name, stored in keys.items()}
+    return {name: build_input(con, name, as_of, series_key=stored, vintage=vintage) for name, stored in keys.items()}
