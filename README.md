@@ -26,7 +26,8 @@ See [docs/README.md](docs/README.md) for the full spec and design docs.
 Python 3.11 or later. From the repo root:
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
+pip install --upgrade pip          # older pip cannot install a pyproject-only package in editable mode
 pip install -e ".[dev]"
 
 export FRED_API_KEY=...            # free key: https://fred.stlouisfed.org/docs/api/api_key.html
