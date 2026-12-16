@@ -1,0 +1,99 @@
+# Series catalog (spec 8). The source for series IDs; the spec points here.
+# frequency: d daily, w weekly, m monthly, q quarterly.
+# verified: checked on FRED by a person. Unverified IDs fail loudly on the first
+# `desk ingest fred --metadata` run.
+# group/card drive the dashboard; rules lists classifier rules that read the series.
+
+defaults:
+  module: m1
+  source: fred
+
+series:
+  # ---- classifier inputs -------------------------------------------------
+  - {key: unrate, source_id: UNRATE, frequency: m, seasonal_adj: SA, title: Unemployment rate,
+     units: "%", group: Labor, rules: [E2, L1], history_start: 1948-01-01, stale_after_days: 45}
+  - {key: sahm, source_id: SAHMREALTIME, frequency: m, seasonal_adj: SA, title: Sahm rule indicator,
+     units: pts, group: Labor, rules: [R1, alert3], history_start: 1959-12-01, stale_after_days: 45}
+  - {key: claims_4wk, source_id: IC4WSA, frequency: w, seasonal_adj: SA, title: "Initial claims, 4-wk avg",
+     units: k, scale: 0.001, group: Labor, rules: [R2], history_start: 1967-01-28, stale_after_days: 14}
+  - {key: ism_mfg, source: manual, source_id: null, frequency: m, seasonal_adj: SA, title: ISM manufacturing PMI,
+     units: "", group: Growth, rules: [R4, E1], history_start: null, stale_after_days: 45, expected_month_lag: 1,
+     notes: "Entered by hand from ismworld.org (design 6.2); not on FRED since 2016. expected_month_lag:
+       the rules expect last month's value (published before the jobs report), so a month not yet
+       entered is 'no data' rather than falling back to the month before"}
+  - {key: indpro, source_id: INDPRO, frequency: m, seasonal_adj: SA, title: Industrial production,
+     units: index, group: Growth, rules: [R4], card_transform: yoy_pct, card_title: "Industrial production, y/y",
+     history_start: 1919-01-01, stale_after_days: 45}
+  - {key: curve_10y3m, source_id: T10Y3M, frequency: d, seasonal_adj: NSA, title: "Yield curve, 10y − 3m",
+     units: pts, group: Rates, rules: [E3, L3, alert4], history_start: 1982-01-04, stale_after_days: 7}
+  - {key: hy_oas, source_id: BAMLH0A0HYM2, frequency: d, seasonal_adj: NSA, title: High-yield spread,
+     units: "%", group: Credit, rules: [R3, E4, L5, alert5], history_start: 2023-04-01, stale_after_days: 7, history_window_years: 3,
+     verified: true, notes: "ICE BofA; FRED keeps 3 years since Apr 2026; internal use only per ICE terms"}
+  - {key: core_pce, source_id: PCEPILFE, frequency: m, seasonal_adj: SA, title: Core PCE price index,
+     units: index, group: Inflation, rules: [L2], card_transform: yoy_pct, card_title: "Core PCE, year over year",
+     history_start: 1959-01-01, stale_after_days: 75}
+  - {key: fed_funds, source_id: FEDFUNDS, frequency: m, seasonal_adj: NSA, title: "Fed funds, effective (monthly)",
+     units: "%", group: Rates, rules: [L4, regime], history_start: 1954-07-01, stale_after_days: 45}
+  - {key: fed_funds_daily, source_id: DFF, frequency: d, seasonal_adj: NSA, title: "Fed funds, effective",
+     units: "%", group: Rates, rules: [], history_start: 1954-07-01, stale_after_days: 7}
+  - {key: ust_2y, source_id: DGS2, frequency: d, seasonal_adj: NSA, title: 2-year Treasury yield,
+     units: "%", group: Rates, rules: [regime], history_start: 1976-06-01, stale_after_days: 7}
+
+  # ---- substitutes (shadow variant and Phase 2 backtest; design 6.9) -----
+  - {key: baa_10y, source_id: BAA10Y, frequency: d, seasonal_adj: NSA, title: Baa minus 10-year,
+     units: pts, group: Credit, rules: [], history_start: 1986-01-02, stale_after_days: 7, card: false}
+  - {key: baa, source_id: BAA, frequency: m, seasonal_adj: NSA, title: Moody's Baa yield,
+     units: "%", group: Credit, rules: [], history_start: 1919-01-01, stale_after_days: 45, card: false}
+  - {key: gs10, source_id: GS10, frequency: m, seasonal_adj: NSA, title: "10-year Treasury (monthly)",
+     units: "%", group: Rates, rules: [], history_start: 1953-04-01, stale_after_days: 45, card: false}
+  - {key: tb3ms, source_id: TB3MS, frequency: m, seasonal_adj: NSA, title: 3-month bill (monthly),
+     units: "%", group: Rates, rules: [], history_start: 1934-01-01, stale_after_days: 45, card: false}
+  - {key: cfnai, source_id: CFNAI, frequency: m, seasonal_adj: SA, title: Chicago Fed National Activity Index,
+     units: index, group: Growth, rules: [], history_start: 1967-03-01, stale_after_days: 45, card: false}
+
+  # ---- dashboard-only ----------------------------------------------------
+  - {key: payems, source_id: PAYEMS, frequency: m, seasonal_adj: SA, title: Nonfarm payrolls,
+     units: k, group: Labor, rules: [], card_transform: change_1m, card_title: "Payrolls, monthly change",
+     history_start: 1939-01-01, stale_after_days: 45, notes: "Also the monthly-run trigger"}
+  - {key: gdp_real, source_id: A191RL1Q225SBEA, frequency: q, seasonal_adj: SAAR, title: Real GDP growth,
+     units: "%", group: Growth, rules: [], history_start: 1947-04-01, stale_after_days: 120}
+  - {key: retail_sales, source_id: RSAFS, frequency: m, seasonal_adj: SA, title: Retail sales,
+     units: "$m", group: Growth, rules: [], card_transform: yoy_pct, card_title: "Retail sales, y/y",
+     history_start: 1992-01-01, stale_after_days: 45}
+  - {key: cpi, source_id: CPIAUCSL, frequency: m, seasonal_adj: SA, title: CPI,
+     units: index, group: Inflation, rules: [], card_transform: yoy_pct, card_title: "CPI, year over year",
+     history_start: 1947-01-01, stale_after_days: 45}
+  - {key: core_cpi, source_id: CPILFESL, frequency: m, seasonal_adj: SA, title: Core CPI,
+     units: index, group: Inflation, rules: [], card_transform: yoy_pct, card_title: "Core CPI, year over year",
+     history_start: 1957-01-01, stale_after_days: 45}
+  - {key: breakeven_5y, source_id: T5YIE, frequency: d, seasonal_adj: NSA, title: 5-year breakeven inflation,
+     units: "%", group: Inflation, rules: [], history_start: 2003-01-02, stale_after_days: 7}
+  - {key: ust_10y, source_id: DGS10, frequency: d, seasonal_adj: NSA, title: 10-year Treasury yield,
+     units: "%", group: Rates, rules: [], history_start: 1962-01-02, stale_after_days: 7}
+  - {key: curve_10y2y, source_id: T10Y2Y, frequency: d, seasonal_adj: NSA, title: "10y − 2y",
+     units: pts, group: Rates, rules: [], history_start: 1976-06-01, stale_after_days: 7}
+  - {key: real_10y, source_id: DFII10, frequency: d, seasonal_adj: NSA, title: Real 10-year yield,
+     units: "%", group: Rates, rules: [], history_start: 2003-01-02, stale_after_days: 7}
+  - {key: fed_balance_sheet, source_id: WALCL, frequency: w, seasonal_adj: NSA, title: Fed balance sheet,
+     units: "$bn", scale: 0.001, group: Liquidity, rules: [], history_start: 2002-12-18, stale_after_days: 14}
+  - {key: m2, source_id: M2SL, frequency: m, seasonal_adj: SA, title: M2 money supply,
+     units: "$bn", group: Liquidity, rules: [], card_transform: yoy_pct, card_title: "M2, year over year",
+     history_start: 1959-01-01, stale_after_days: 45}
+  - {key: ig_oas, source_id: BAMLC0A0CM, frequency: d, seasonal_adj: NSA, title: Investment-grade spread,
+     units: "%", group: Credit, rules: [], history_start: 2023-04-01, stale_after_days: 7, history_window_years: 3,
+     notes: "ICE BofA; same 3-year limit and terms as hy_oas"}
+  - {key: nfci, source_id: NFCI, frequency: w, seasonal_adj: NSA, title: Chicago Fed financial conditions,
+     units: index, group: Liquidity, rules: [], history_start: 1971-01-08, stale_after_days: 14}
+  - {key: dollar, source_id: DTWEXBGS, frequency: d, seasonal_adj: NSA, title: Broad dollar index,
+     units: index, group: Other, rules: [], history_start: 2006-01-02, stale_after_days: 10}
+  - {key: wti, source_id: DCOILWTICO, frequency: d, seasonal_adj: NSA, title: WTI oil,
+     units: "$/bbl", group: Other, rules: [], history_start: 1986-01-02, stale_after_days: 10}
+  - {key: corp_profits, source_id: CP, frequency: q, seasonal_adj: SAAR, title: Corporate profits,
+     units: "$bn", group: Other, rules: [], card_transform: yoy_pct, card_title: "Corporate profits, y/y",
+     history_start: 1947-01-01, stale_after_days: 120}
+  - {key: usrec, source_id: USREC, frequency: m, seasonal_adj: NSA, title: NBER recession indicator,
+     units: "", group: Reference, rules: [], history_start: 1854-12-01, stale_after_days: 400, card: false}
+
+# Inputs `desk run m1` refreshes before it evaluates (spec 5): the classifier
+# inputs plus payrolls.
+m1_run_inputs: [unrate, sahm, claims_4wk, indpro, curve_10y3m, hy_oas, core_pce, fed_funds, ust_2y, payems]

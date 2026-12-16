@@ -16,7 +16,7 @@ Every module has two documents, written in build order:
 
 Behavior is described only in the design doc, and shapes and numbers only in the spec. Thresholds live only in the classifier doc, never in either. The spec links to the design section for each behavior. Once code exists, the committed config files and database migrations become the source for the shapes, and the spec points to them.
 
-First module: M1 Macro and data layer ([design](design/m1-macro-and-data-layer.md), [spec](specs/m1-macro-and-data-layer.md)).
+First module: M1 Macro and data layer ([design](design/m1-macro-and-data-layer.md), [spec](specs/m1-macro-and-data-layer.md)). Its code is in [`trader_desk/`](../trader_desk/); the config files and migrations there are now the source for its shapes.
 
 M5 Portfolio constructor ([design](design/m5-portfolio-constructor.md), [spec](specs/m5-portfolio-constructor.md)) is designed ahead of M2 to M4 (build order unchanged). Its inputs from those modules are written as proposed interfaces for their designs to confirm.
 
