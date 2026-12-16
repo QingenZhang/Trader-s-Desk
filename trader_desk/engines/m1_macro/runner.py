@@ -15,6 +15,7 @@ from datetime import date
 
 import duckdb
 
+from trader_desk.clock import fred_today
 from trader_desk import config, store
 from trader_desk.engines.m1_macro import alerts as al
 from trader_desk.engines.m1_macro import calendar as cal
@@ -326,7 +327,7 @@ def weekly(con, rules_cfg: dict, as_of: date, *, report: RunReport | None = None
 def run_m1(as_of: date | None = None, *, mode: str = "monthly", fetch: bool = True, fred_source=None,
            note_fn: notes.NoteFn | None = None, write_notes: bool = True, sender: al.Sender | None = None) -> RunReport:
     """The `desk run m1` command. Fetches inputs first (spec 5) unless `fetch=False`."""
-    as_of = as_of or date.today()
+    as_of = as_of or fred_today()
     report = RunReport(mode, as_of)
     if fetch:
         from trader_desk.ingest.jobs import ingest_fred

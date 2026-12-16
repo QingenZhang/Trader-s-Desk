@@ -13,6 +13,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from trader_desk.clock import fred_today
 from trader_desk import config, store
 from trader_desk.dashboard import render
 from trader_desk.dashboard.view import Page, build_page
@@ -26,7 +27,7 @@ def _cache_key() -> tuple:
             a = store.latest_ingest_run(con)
             b = con.execute("SELECT max(created_at) FROM verdicts").fetchone()[0]
             c = con.execute("SELECT count(*), max(acknowledged_at) FROM alerts").fetchone()
-        return (a, str(b), str(c), date.today().isoformat())
+        return (a, str(b), str(c), fred_today().isoformat())
     except FileNotFoundError:
         return ("missing",)
     except store.StoreBusy:
@@ -46,10 +47,10 @@ def ism_form(page: Page) -> None:
     with st.expander(label, expanded=bool(page.ism_due)):
         with st.form("ism"):
             cols = st.columns(4)
-            default_month = (pd.Timestamp(date.today()) - pd.DateOffset(months=1)).strftime("%Y-%m")
+            default_month = (pd.Timestamp(fred_today()) - pd.DateOffset(months=1)).strftime("%Y-%m")
             month = cols[0].text_input("Month (YYYY-MM)", value=default_month)
             value = cols[1].number_input("PMI", min_value=25.0, max_value=75.0, value=50.0, step=0.1)
-            released = cols[2].date_input("Official release date", value=date.today())
+            released = cols[2].date_input("Official release date", value=fred_today())
             correct = cols[3].checkbox("Correction")
             if st.form_submit_button("Save"):
                 from trader_desk.engines.m1_macro.runner import run_m1

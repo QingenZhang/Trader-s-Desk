@@ -13,6 +13,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from trader_desk.clock import fred_today
 from trader_desk import config
 from trader_desk.engines.m1_macro.calendar import first_friday
 from trader_desk.engines.m1_macro.classifier import PHASE_NAMES, REGIME_NAMES
@@ -226,7 +227,7 @@ def _card(con, key: str, group: str, tag: str, thr_key: str | None, thr_label: s
         if freq == "q":
             date_label = f"Q{last_date.quarter} {last_date.year}"
     if key == "ism_mfg":
-        expected = (pd.Period(as_of or date.today(), "M") - 1)
+        expected = (pd.Period(as_of or fred_today(), "M") - 1)
         if pd.Period(last_date, "M") < expected:
             date_label += f" · {expected.strftime('%b')} due"
     thr = float(thresholds[thr_key]) if thr_key else None
@@ -257,7 +258,7 @@ def latest_monthly(con, variant: str = "primary") -> dict | None:
 
 
 def build_page(con: duckdb.DuckDBPyConnection, today: date | None = None) -> Page:
-    today = today or date.today()
+    today = today or fred_today()
     rules_cfg = config.load_rules()
     thresholds = rules_cfg["thresholds"]
     v = latest_monthly(con)

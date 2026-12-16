@@ -9,6 +9,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from trader_desk.clock import fred_today
 from trader_desk import config
 from trader_desk.store.ids import new_id
 from trader_desk.store.pit import series_asof
@@ -73,7 +74,7 @@ def check_series(spec: config.SeriesSpec, s: pd.Series, today: date, meta_title:
 
 def run_checks(con: duckdb.DuckDBPyConnection, run_id: str, today: date | None = None,
                skip: set[str] | None = None) -> list[CheckResult]:
-    today = today or date.today()
+    today = today or fred_today()
     titles = dict(con.execute("SELECT series_key, title FROM series WHERE last_updated IS NOT NULL").fetchall())
     results: list[CheckResult] = []
     for spec in config.catalog().values():

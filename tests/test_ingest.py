@@ -226,3 +226,40 @@ def test_http_error_carries_fred_message():
     s = Session([Resp(400, {"error_code": 400, "error_message": "Bad Request. Something specific."})])
     with pytest.raises(HttpError, match="Something specific"):
         get_json("u", {}, session=s, sleep=lambda x: None)
+
+
+def test_nightly_never_asks_fred_about_its_future(desk):
+    """A machine ahead of New York (e.g. UTC+8) must not send tomorrow's date."""
+    from trader_desk.ingest.fred import plan_start
+    src = FakeFred(obs={"PAYEMS": load("PAYEMS_observations.json")})
+    jobs.ingest_fred(["payems"], full=True, source=src)
+    src.calls.clear()
+    with store.read() as con:
+        # last stored vintage is 2026-12-05; FRED's today is that same day
+        assert plan_start(con, src, "payems", "PAYEMS", False, today=date(2026, 12, 5)) is None
+        assert plan_start(con, src, "payems", "PAYEMS", False, today=date(2026, 12, 6)) is None
+    assert src.calls == [("vintages", "PAYEMS", date(2026, 12, 6))]  # only the second call reaches FRED
+
+
+def test_vintage_check_server_error_falls_back_to_fetch(desk):
+    from trader_desk.ingest.fred import plan_start
+
+    class Down(FakeFred):
+        def vintage_dates(self, series_id, realtime_start):
+            raise HttpError(500, "Internal Server Error")
+
+    src = FakeFred(obs={"PAYEMS": load("PAYEMS_observations.json")})
+    jobs.ingest_fred(["payems"], full=True, source=src)
+    with store.read() as con:
+        assert plan_start(con, Down(), "payems", "PAYEMS", False, today=date(2026, 12, 16)) == date(2026, 12, 6)
+
+
+def test_client_clamps_future_realtime_start(monkeypatch):
+    from trader_desk.ingest import fred as fredmod
+    from trader_desk.ingest.fred import FredClient
+    monkeypatch.setattr(fredmod, "fred_today", lambda: date(2026, 12, 16))
+    sess = FredSession([date(2026, 12, 1)])
+    client = FredClient("k", limiter=RateLimiter(10**6), session=sess)
+    assert client.vintage_dates("UNRATE", date(2026, 12, 17)) == []
+    client.observations("UNRATE", date(2026, 12, 17))
+    assert sess.obs_calls[0][0] == date(2026, 12, 16)

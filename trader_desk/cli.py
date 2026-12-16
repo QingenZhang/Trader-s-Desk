@@ -10,6 +10,7 @@ from pathlib import Path
 
 import click
 
+from trader_desk.clock import fred_today
 from trader_desk import config, store
 
 
@@ -80,7 +81,7 @@ def nightly() -> None:
     from trader_desk.ingest import jobs
     run = jobs.ingest_fred()
     _print_run(run)
-    if date.today().weekday() == 6:
+    if fred_today().weekday() == 6:
         _print_run(jobs.fred_metadata())
 
 
@@ -167,7 +168,7 @@ def check(live: bool) -> None:
         click.echo("Calling FRED (series UNRATE) ...", err=True)
         meta = src.series_meta("UNRATE")
         click.echo(f"FRED ok: {meta['id']} '{meta['title']}', last updated {meta['last_updated']}")
-        vint = src.vintage_dates("UNRATE", date.today().replace(day=1))
+        vint = src.vintage_dates("UNRATE", fred_today().replace(day=1))
         click.echo(f"Vintages this month: {len(vint)}")
         return
     from trader_desk.ingest.checks import latest_checks
@@ -204,7 +205,7 @@ def dashboard(port: int) -> None:
 def demo_db(as_of) -> None:
     """Build a database of synthetic data (no network) to try the page. Uses DESK_DATA_DIR."""
     from trader_desk.demo import build_demo
-    end = _date(as_of) or date.today()
+    end = _date(as_of) or fred_today()
     path = build_demo(end)
     click.echo(f"Synthetic demo database written to {path}. Run `desk dashboard`.")
 

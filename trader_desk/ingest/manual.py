@@ -6,6 +6,7 @@ from datetime import date
 
 import duckdb
 
+from trader_desk.clock import fred_today
 from trader_desk.ingest.runs import RunRecord
 from trader_desk.store.pit import Version, series_asof, upsert_versions
 
@@ -33,7 +34,7 @@ def enter_value(
     correction (`correct=True`) is known from the day it is entered, which
     closes the old row like any revision.
     """
-    today = today or date.today()
+    today = today or fred_today()
     month = month.replace(day=1)
     lo, hi = LIMITS.get(series_key, (float("-inf"), float("inf")))
     if not lo <= value <= hi:

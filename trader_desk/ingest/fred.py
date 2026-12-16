@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Iterable, Protocol
 
 from trader_desk import config
+from trader_desk.clock import fred_today
 from trader_desk.ingest.http import HttpError, RateLimiter, get_json
 from trader_desk.progress import say
 from trader_desk.store.pit import OPEN_END, Version, last_vintage, upsert_versions
@@ -77,6 +78,8 @@ class FredClient:
             json.dump(doc, fh)
 
     def vintage_dates(self, series_id: str, realtime_start: date) -> list[date]:
+        if realtime_start > fred_today():
+            return []  # FRED rejects a real-time date in its future; nothing can be there yet
         out: list[date] = []
         offset = 0
         while True:
@@ -98,7 +101,16 @@ class FredClient:
         vintages. Windows touch (each ends the day before the next starts), so
         a value FRED clips at a window edge is re-joined by the upsert.
         """
-        vintages = [d for d in self.vintage_dates(series_id, realtime_start) if d >= realtime_start]
+        realtime_start = min(realtime_start, fred_today())
+        try:
+            vintages = [d for d in self.vintage_dates(series_id, realtime_start) if d >= realtime_start]
+        except HttpError as exc:
+            if not _server_side(exc):
+                raise
+            # The vintage list is only needed to split long ranges. A nightly
+            # range is short, so ask for it in one go.
+            say("    %s: vintage list unavailable (%s), fetching in one window", series_id, exc)
+            vintages = []
         if len(vintages) <= VINTAGE_CHUNK:
             return self._observations_window(series_id, realtime_start, OPEN_END)
         starts = [realtime_start] + vintages[VINTAGE_CHUNK::VINTAGE_CHUNK]
@@ -126,7 +138,7 @@ class FredClient:
                     doc = self._get("series/observations", f"{series_id}_obs_current", series_id=series_id,
                                     limit=PAGE)
                     for o in doc.get("observations", []):
-                        o["realtime_start"] = date.today().isoformat()
+                        o["realtime_start"] = fred_today().isoformat()
                         o["realtime_end"] = OPEN_END.isoformat()
                     return doc.get("observations", [])
                 raise
@@ -162,14 +174,36 @@ def to_versions(rows: Iterable[dict]) -> list[Version]:
     ]
 
 
-def plan_start(con, source: FredSource, series_key: str, source_id: str, full: bool) -> date | None:
-    """Where to start fetching, or None when FRED has no new vintage (spec 3 step 1)."""
+def _server_side(exc: HttpError) -> bool:
+    return exc.status is None or exc.status >= 500
+
+
+def plan_start(con, source: FredSource, series_key: str, source_id: str, full: bool,
+               today: date | None = None) -> date | None:
+    """Where to start fetching, or None when FRED has no new vintage (spec 3 step 1).
+
+    `today` is FRED's (US Eastern) date. A series already holding today's
+    vintage can't have a newer one, so FRED isn't asked: asking with a
+    real-time start of tomorrow is an error on FRED's side. If the vintage
+    list itself fails on FRED's side (5xx), fetch from the day after the last
+    stored vintage instead of skipping the series.
+    """
     if full:
         return EARLIEST_REALTIME
     last = last_vintage(con, series_key)
     if last is None:
         return EARLIEST_REALTIME
-    new = [d for d in source.vintage_dates(source_id, last + timedelta(days=1)) if d > last]
+    today = today or fred_today()
+    nxt = last + timedelta(days=1)
+    if nxt > today:
+        return None
+    try:
+        new = [d for d in source.vintage_dates(source_id, nxt) if d > last]
+    except HttpError as exc:
+        if not _server_side(exc):
+            raise
+        say("    %s: vintage check unavailable (%s), fetching from %s instead", source_id, exc, nxt)
+        return nxt
     return min(new) if new else None
 
 
