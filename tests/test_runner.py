@@ -216,3 +216,14 @@ def test_run_fetches_first_and_sees_friday_payrolls(desk):
     assert q("SELECT max(run_month) FROM m1_state")[0][0] == date(2026, 12, 1)
     assert q("SELECT note FROM verdicts WHERE run_kind='monthly'")[0][0] == "Quiet month."
     assert notes_seen and notes_seen[0]["current"]["headline"].startswith("Mid cycle")
+
+
+def test_seed_runs_with_inputs_never_stored(desk):
+    """ISM not entered yet and HY spreads absent for early seed months: no data, not a crash."""
+    world = monthly_world("2023-06", "2026-12")
+    world.pop("ism_mfg", None)
+    world.pop("hy_oas", None)
+    with store.write() as con:
+        store_world(con, world, JAN_RUN)
+    monthly(DEC_RUN)
+    assert q("SELECT count(*) FROM verdicts")[0][0] == 25

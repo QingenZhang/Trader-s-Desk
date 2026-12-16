@@ -40,7 +40,9 @@ def series_asof(con: duckdb.DuckDBPyConnection, series_key: str, as_of: date | N
             [series_key, as_of, as_of],
         ).fetchall()
     if not rows:
-        return pd.Series(dtype=float, name=series_key)
+        # Keep the DatetimeIndex even when empty, so callers can resample
+        # without a special case (a series not entered or not yet known).
+        return pd.Series(dtype=float, name=series_key, index=pd.DatetimeIndex([], name="obs_date"))
     idx = pd.DatetimeIndex([pd.Timestamp(r[0]) for r in rows], name="obs_date")
     return pd.Series([r[1] for r in rows], index=idx, dtype=float, name=series_key)
 

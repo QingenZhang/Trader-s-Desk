@@ -56,8 +56,10 @@ def monthly_from_daily(daily: pd.Series, as_of: date) -> tuple[pd.Series, pd.Per
 
 
 def to_monthly(raw: pd.Series) -> tuple[pd.Series, pd.Period | None]:
+    if raw.empty:
+        return pd.Series(dtype=float, index=pd.PeriodIndex([], freq="M")), None
     s = raw.copy()
-    s.index = s.index.to_period("M")
+    s.index = pd.DatetimeIndex(s.index).to_period("M")
     s = s[~s.index.duplicated(keep="last")]
     present = s.dropna()
     if present.empty:
