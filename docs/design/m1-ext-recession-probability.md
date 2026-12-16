@@ -50,6 +50,21 @@ The model answers one question each month: how likely is it that the US is in an
 
 **What it never does.** It never changes the phase, the regime, persistence, the provisional flag or the confidence count. It raises no alerts: the classifier doc's five alert events stay the only ones. The rules and the model may disagree, and the page shows both without reconciling them.
 
+## Data needed beyond M1
+
+One new item: a hand-entered file of NBER turning points with their announcement dates. Everything else is already in the M1 catalog.
+
+| Data | Why | Free source | Status |
+| --- | --- | --- | --- |
+| NBER peak and trough months since 1969, each with the date NBER announced it | Point-in-time training labels: a month counts as recession only once NBER had said so | [NBER announcements page](https://www.nber.org/research/business-cycle-dating/business-cycle-dating-committee-announcements), about 16 rows | New. Shared with the [decision tree extension](m1-ext-decision-tree.md), built once for both |
+| Curve, Baa spread, Sahm indicator, NBER indicator | Inputs and outcome | FRED, already in the M1 catalog | No change |
+
+**Not needed:**
+
+- **Real-time vintages before ALFRED's coverage.** The curve and Baa spread are market yields that are not revised, and the Sahm series is real-time by construction, so their old values are what was known at the time.
+- **Longer high-yield spread history.** The model uses Baa minus 10-year both when fitting and live.
+- **ISM history** and **phase labels.** The model uses neither.
+
 ## Implementation sketch (for the future spec)
 
 One config file, two tables, one reference file and one command, reusing the catalog series, the store, the point-in-time helper and the run calendar M1 already has.
