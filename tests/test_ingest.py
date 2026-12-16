@@ -238,7 +238,7 @@ def test_nightly_never_asks_fred_about_its_future(desk):
         # last stored vintage is 2026-12-05; FRED's today is that same day
         assert plan_start(con, src, "payems", "PAYEMS", False, today=date(2026, 12, 5)) is None
         assert plan_start(con, src, "payems", "PAYEMS", False, today=date(2026, 12, 6)) is None
-    assert src.calls == [("vintages", "PAYEMS", date(2026, 12, 6))]  # only the second call reaches FRED
+    assert src.calls == [("vintages", "PAYEMS", date(2026, 12, 5))]  # only the second call reaches FRED
 
 
 def test_vintage_check_server_error_falls_back_to_fetch(desk):
@@ -263,3 +263,37 @@ def test_client_clamps_future_realtime_start(monkeypatch):
     assert client.vintage_dates("UNRATE", date(2026, 12, 17)) == []
     client.observations("UNRATE", date(2026, 12, 17))
     assert sess.obs_calls[0][0] == date(2026, 12, 16)
+
+
+def test_nightly_vintage_check_never_asks_an_empty_range(desk):
+    """FRED answers vintagedates with HTTP 500 when the range holds no vintage."""
+
+    class LikeFred(FakeFred):
+        def vintage_dates(self, series_id, realtime_start):
+            got = super().vintage_dates(series_id, realtime_start)
+            if not got:
+                raise HttpError(500, "Internal Server Error")
+            return got
+
+    src = LikeFred(obs={"PAYEMS": load("PAYEMS_observations.json")}, vintages={"PAYEMS": [date(2026, 12, 5)]})
+    jobs.ingest_fred(["payems"], full=True, source=src)
+    src.calls.clear()
+    run = jobs.ingest_fred(["payems"], source=src)
+    assert run.status == "ok" and [c[0] for c in src.calls] == ["vintages"]
+
+
+def test_debug_prints_url_with_key_masked(caplog):
+    import logging
+    from trader_desk import progress
+    from trader_desk.ingest.fred import FredClient
+    sess = FredSession([date(2026, 12, 1)])
+    client = FredClient("SECRETKEY", limiter=RateLimiter(10**6), session=sess)
+    progress.set_debug(True)
+    try:
+        with caplog.at_level(logging.INFO, logger="desk.progress"):
+            client.vintage_dates("UNRATE", date(2026, 12, 1))
+    finally:
+        progress.set_debug(False)
+    text = caplog.text
+    assert "series/vintagedates?series_id=UNRATE" in text and "api_key=%2A%2A%2A" in text
+    assert "SECRETKEY" not in text

@@ -35,11 +35,13 @@ class DeskGroup(click.Group):
 
 @click.group(cls=DeskGroup)
 @click.option("-v", "--verbose", is_flag=True)
-def main(verbose: bool) -> None:
+@click.option("--debug", is_flag=True, help="Print each FRED request URL (API key masked).")
+def main(verbose: bool, debug: bool) -> None:
     """Trader's desk jobs. Data lives in ./data (override with DESK_DATA_DIR)."""
     logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, format="%(levelname)s %(message)s")
     from trader_desk import progress
     progress.enable()  # timestamped progress lines on stderr for long jobs
+    progress.set_debug(debug)
 
 
 def _print_run(run) -> None:

@@ -24,12 +24,13 @@ import json
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlencode
 from typing import Iterable, Protocol
 
 from trader_desk import config
 from trader_desk.clock import fred_today
 from trader_desk.ingest.http import HttpError, RateLimiter, get_json
-from trader_desk.progress import say
+from trader_desk.progress import debug_enabled, say
 from trader_desk.store.pit import OPEN_END, Version, last_vintage, upsert_versions
 
 EARLIEST_REALTIME = date(1776, 7, 4)  # FRED's documented minimum real-time date
@@ -61,6 +62,9 @@ class FredClient:
     def _get(self, endpoint: str, label: str, **params) -> dict:
         params = {**params, "api_key": self.api_key, "file_type": "json"}
         self._n += 1
+        if debug_enabled():
+            shown = {**params, "api_key": "***"}
+            say("    GET %s/%s?%s", self.base, endpoint, urlencode(shown))
         t0 = time.monotonic()
         doc = get_json(f"{self.base}/{endpoint}", params, limiter=self.limiter, retries=self.retries,
                        timeout=self.timeout, session=self.session, label=f"{endpoint} {label}")
@@ -198,7 +202,10 @@ def plan_start(con, source: FredSource, series_key: str, source_id: str, full: b
     if nxt > today:
         return None
     try:
-        new = [d for d in source.vintage_dates(source_id, nxt) if d > last]
+        # Ask from the last stored vintage, not the day after: FRED answers
+        # series/vintagedates with HTTP 500 (not an empty list) when the range
+        # holds no vintage, which is the usual nightly case.
+        new = [d for d in source.vintage_dates(source_id, last) if d > last]
     except HttpError as exc:
         if not _server_side(exc):
             raise

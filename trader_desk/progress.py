@@ -12,6 +12,18 @@ import sys
 log = logging.getLogger("desk.progress")
 
 
+_debug = False
+
+
+def set_debug(on: bool) -> None:
+    global _debug
+    _debug = on
+
+
+def debug_enabled() -> bool:
+    return _debug
+
+
 def say(message: str, *args) -> None:
     log.info(message, *args)
 
