@@ -2,7 +2,7 @@
 
 Dec 16, 2026 · Troy · Status: parked, not scheduled · Related: [M1 design](m1-macro-and-data-layer.md), [M1 spec](../specs/m1-macro-and-data-layer.md), [classifier rules](../macro-cycle-classifier.md), [recession probability model](m1-ext-recession-probability.md), [review copy](https://claude.ai/artifact/8WgKGRz4611NXGYAjRJZLF)
 
-> **Parked (Dec 16, 2026).** Agreed as a standalone design, not part of M1 and not scheduled. Re-assess and re-evaluate this design when work on it actually starts: the data, the backtest results and the M1 build may have changed what fits. The implementation spec gets written then.
+> **Parked (Dec 16, 2026).** Agreed for now as a standalone design, not part of M1 and not scheduled. Troy wants a deeper review of this design before work on it starts: re-assess and re-evaluate it then, because the data, the backtest results and the M1 build may have changed what fits. The implementation spec gets written then.
 
 ## Summary
 
