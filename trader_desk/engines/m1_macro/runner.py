@@ -23,6 +23,7 @@ from trader_desk.engines.m1_macro import note as notes
 from trader_desk.engines.m1_macro.persistence import State, early_eligible, month_add, step
 from trader_desk.engines.m1_macro.rules import MET
 from trader_desk.store.ids import new_id
+from trader_desk.progress import say as progress
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +43,7 @@ class RunReport:
 
     def say(self, text: str) -> None:
         self.messages.append(text)
-        log.info(text)
+        progress(text)
 
 
 # ------------------------------------------------------------------ state io
@@ -150,6 +151,7 @@ def run_month(con, rules_cfg: dict, *, month: date, as_of: date, run_kind: str, 
     """Evaluate one run month for one variant and store verdict, state and alerts."""
     cfg, _ = clf.variant_config(rules_cfg, variant)
     t = cfg["thresholds"]
+    progress("  evaluating %s (%s, %s, data as of %s)", f"{month:%b %Y}", run_kind + (" catch-up" if catch_up else ""), variant, as_of)
     prev = official_state(con, variant, before=month)
     if prev is not None and prev.run_month != month_add(month, -1) and run_kind != "seed":
         log.warning("m1 state jumps from %s to %s", prev.run_month, month)
@@ -339,6 +341,7 @@ def run_m1(as_of: date | None = None, *, mode: str = "monthly", fetch: bool = Tr
         else:
             monthly(con, rules_cfg, as_of, mode=mode, report=report, sender=sender)
     if write_notes and report.pending_notes:
+        progress("Asking Claude for the monthly note ...")
         written = {}
         for vid, current, previous in report.pending_notes:  # no connection held during the API call
             written[vid] = notes.write_note(_note_view(current), previous, note_fn)

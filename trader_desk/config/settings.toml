@@ -18,7 +18,8 @@ anthropic_api_key_env = "ANTHROPIC_API_KEY"
 [fred]
 base_url = "https://api.stlouisfed.org/fred"
 requests_per_minute = 60      # FRED allows ~120; half for headroom (spec 3)
-timeout_seconds = 30
+connect_timeout_seconds = 10  # give up on a connection that never opens
+read_timeout_seconds = 90     # give up when FRED sends nothing for this long (big histories can be slow to start)
 retries = 3
 
 [schedule]

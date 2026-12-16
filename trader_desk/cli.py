@@ -37,6 +37,8 @@ class DeskGroup(click.Group):
 def main(verbose: bool) -> None:
     """Trader's desk jobs. Data lives in ./data (override with DESK_DATA_DIR)."""
     logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, format="%(levelname)s %(message)s")
+    from trader_desk import progress
+    progress.enable()  # timestamped progress lines on stderr for long jobs
 
 
 def _print_run(run) -> None:
@@ -162,6 +164,7 @@ def check(live: bool) -> None:
     if live:
         from trader_desk.ingest.jobs import default_source
         src = default_source()
+        click.echo("Calling FRED (series UNRATE) ...", err=True)
         meta = src.series_meta("UNRATE")
         click.echo(f"FRED ok: {meta['id']} '{meta['title']}', last updated {meta['last_updated']}")
         vint = src.vintage_dates("UNRATE", date.today().replace(day=1))

@@ -175,3 +175,54 @@ def test_checks_flag_stale_and_truncated(desk):
     s = pd.Series([4.0] * 3, index=pd.to_datetime(["2026-01-01", "2026-02-01", "2026-04-01"]))
     names = {r.check_name for r in check_series(spec, s, date(2026, 12, 16))}
     assert {"staleness", "gaps", "history_truncation"} <= names
+
+
+class FredSession:
+    """Fake FRED HTTP: answers 400 like FRED when a real-time range spans over 2,000 vintages."""
+
+    def __init__(self, vintages):
+        self.vintages = vintages
+        self.obs_calls = []
+
+    def get(self, url, params=None, timeout=None):
+        if url.endswith("series/vintagedates"):
+            start = date.fromisoformat(params["realtime_start"])
+            v = [d.isoformat() for d in self.vintages if d >= start]
+            return Resp(200, {"count": len(v), "vintage_dates": v})
+        a, b = date.fromisoformat(params["realtime_start"]), date.fromisoformat(params["realtime_end"])
+        self.obs_calls.append((a, b))
+        inside = [d for d in self.vintages if a <= d <= b]
+        if len(inside) > 2000:
+            r = Resp(400, {"error_code": 400, "error_message": "Bad Request. The vintage dates exceed the limit."})
+            return r
+        # one observation per day, each first known the day after; values never revised
+        rows = [{"date": (d - pd_one).isoformat(), "value": "1.0",
+                 "realtime_start": max(d, a).isoformat(), "realtime_end": b.isoformat()}
+                for d in self.vintages if d <= b]
+        return Resp(200, {"count": len(rows), "observations": rows})
+
+
+pd_one = __import__("datetime").timedelta(days=1)
+
+
+def test_daily_series_backfill_is_chunked_and_rejoined(desk):
+    from datetime import timedelta
+    from trader_desk.ingest.fred import FredClient
+    vintages = [date(2010, 1, 1) + timedelta(days=i) for i in range(4500)]
+    sess = FredSession(vintages)
+    client = FredClient("k", limiter=RateLimiter(10**6), session=sess)
+    rows = client.observations("T10Y3M", EARLIEST_REALTIME)
+    assert len(sess.obs_calls) == 3 and sess.obs_calls[0][0] == EARLIEST_REALTIME
+    assert all(b + timedelta(days=1) == a2 for (_, b), (a2, _) in zip(sess.obs_calls, sess.obs_calls[1:]))
+    with store.write() as con:
+        from trader_desk.ingest.fred import store_series
+        store_series(con, "curve_10y3m", rows, "r")
+        n, open_rows = con.execute("SELECT count(*), count(*) FILTER (WHERE realtime_end = '9999-12-31') "
+                                   "FROM observations WHERE series_key='curve_10y3m'").fetchone()
+    assert n == open_rows == 4500   # values split at window edges are joined back into one row each
+
+
+def test_http_error_carries_fred_message():
+    s = Session([Resp(400, {"error_code": 400, "error_message": "Bad Request. Something specific."})])
+    with pytest.raises(HttpError, match="Something specific"):
+        get_json("u", {}, session=s, sleep=lambda x: None)

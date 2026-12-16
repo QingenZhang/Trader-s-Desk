@@ -7,6 +7,8 @@ from typing import Any, Callable
 
 import requests
 
+from trader_desk.progress import say
+
 
 class RateLimiter:
     """At most `per_minute` calls per minute, spaced evenly. Clock and sleep are injectable for tests."""
@@ -26,9 +28,20 @@ class RateLimiter:
         self._next = now + self.interval
 
 
+def _api_message(body: str) -> str:
+    """FRED puts the reason in JSON: {"error_code": 400, "error_message": "Bad Request. ..."}."""
+    try:
+        import json
+        doc = json.loads(body)
+        return str(doc.get("error_message") or doc.get("message") or "")[:500]
+    except (ValueError, AttributeError):
+        return body.strip()[:300]
+
+
 class HttpError(RuntimeError):
     def __init__(self, status: int | None, message: str, body: str = ""):
-        super().__init__(f"HTTP {status}: {message}")
+        detail = _api_message(body) if body else ""
+        super().__init__(f"HTTP {status}: {message}" + (f" ({detail})" if detail and detail != message else ""))
         self.status = status
         self.body = body
 
@@ -39,7 +52,8 @@ def get_json(
     *,
     limiter: RateLimiter | None = None,
     retries: int = 3,
-    timeout: float = 30,
+    timeout: float | tuple[float, float] = (10, 90),
+    label: str = "",
     session: requests.Session | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
@@ -52,13 +66,16 @@ def get_json(
         try:
             resp = sess.get(url, params=params, timeout=timeout)
         except requests.RequestException as exc:
+            problem = type(exc).__name__
             if attempt >= retries:
-                raise HttpError(None, f"{type(exc).__name__}: {exc}") from exc
+                raise HttpError(None, f"{problem} after {retries + 1} tries: {exc}") from exc
         else:
             if resp.status_code == 200:
                 return resp.json()
             retryable = resp.status_code == 429 or resp.status_code >= 500
             if not retryable or attempt >= retries:
                 raise HttpError(resp.status_code, resp.reason or "error", resp.text[:2000])
+            problem = f"HTTP {resp.status_code}"
+        say("    %s: %s, retry %d of %d in %ds", label or url, problem, attempt + 1, retries, 2 ** attempt)
         sleep(2 ** attempt)
         attempt += 1

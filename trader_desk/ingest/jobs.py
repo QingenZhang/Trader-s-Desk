@@ -6,6 +6,7 @@ network calls (design 4.1): read what is stored, fetch, then write.
 
 from __future__ import annotations
 
+import time
 from datetime import date, datetime
 
 from trader_desk import config, store
@@ -13,6 +14,7 @@ from trader_desk.ingest import checks
 from trader_desk.ingest.fred import FredClient, FredSource, plan_start, store_series
 from trader_desk.ingest.http import HttpError
 from trader_desk.ingest.runs import RunRecord
+from trader_desk.progress import say
 
 
 class MissingApiKey(RuntimeError):
@@ -60,24 +62,35 @@ def ingest_fred(keys: list[str] | None = None, *, full: bool = False, source: Fr
     keys = fred_keys(keys)
     source = source or default_source()
     run = RunRecord(job=job or ("alfred_backfill" if full else "fred_nightly"))
+    t_start = time.monotonic()
+    say("%s: %d series", run.job, len(keys))
 
-    with store.write() as con:  # 1. read what is stored
+    with store.write() as con:  # 1. read what is stored, ask FRED for new vintages
         sync_catalog(con)
         plans: dict[str, date | None] = {}
-        for k in keys:
+        for i, k in enumerate(keys, 1):
             try:
                 plans[k] = plan_start(con, source, k, cat[k].source_id, full)
             except HttpError as exc:
                 run.errors[k] = str(exc)
+                say("[%d/%d] %s (%s): vintage check failed: %s", i, len(keys), k, cat[k].source_id, exc)
+                continue
+            if not full:
+                say("[%d/%d] %s (%s): %s", i, len(keys), k, cat[k].source_id,
+                    "no new vintage, skipping" if plans[k] is None else f"new data from {plans[k]}")
 
+    todo = [(k, s) for k, s in plans.items() if s is not None]
     fetched: dict[str, list[dict]] = {}  # 2. fetch, no connection held
-    for k, start in plans.items():
-        if start is None:
-            continue
+    for i, (k, start) in enumerate(todo, 1):
+        t0 = time.monotonic()
+        say("[%d/%d] %s (%s): fetching from %s ...", i, len(todo), k, cat[k].source_id, start)
         try:
             fetched[k] = source.observations(cat[k].source_id, start)
         except HttpError as exc:
             run.errors[k] = str(exc)
+            say("[%d/%d] %s: FAILED, carrying on with the rest: %s", i, len(todo), k, exc)
+            continue
+        say("[%d/%d] %s: %d rows in %.1fs", i, len(todo), k, len(fetched[k]), time.monotonic() - t0)
 
     with store.write() as con:  # 3. write, check, record
         for k, rows in fetched.items():
@@ -85,8 +98,10 @@ def ingest_fred(keys: list[str] | None = None, *, full: bool = False, source: Fr
             run.rows_new += new
             run.rows_revised += revised
             run.touched.append(k)
+            say("  stored %s: %d new, %d revised", k, new, revised)
         checks.run_checks(con, run.run_id, today)
         run.save(con)
+    say("%s done in %.0fs: %s", run.job, time.monotonic() - t_start, run.status)
     return run
 
 
@@ -97,11 +112,13 @@ def fred_metadata(keys: list[str] | None = None, *, source: FredSource | None = 
     source = source or default_source()
     run = RunRecord(job="fred_metadata")
     metas: dict[str, dict] = {}
-    for k in keys:
+    for i, k in enumerate(keys, 1):
         try:
             metas[k] = source.series_meta(cat[k].source_id)
+            say("[%d/%d] %s (%s): %s", i, len(keys), k, cat[k].source_id, metas[k].get("title"))
         except HttpError as exc:
             run.errors[k] = str(exc)
+            say("[%d/%d] %s (%s): FAILED: %s", i, len(keys), k, cat[k].source_id, exc)
     with store.write() as con:
         sync_catalog(con)
         for k, m in metas.items():

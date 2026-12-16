@@ -21,16 +21,19 @@ from __future__ import annotations
 
 import gzip
 import json
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Protocol
 
 from trader_desk import config
 from trader_desk.ingest.http import HttpError, RateLimiter, get_json
+from trader_desk.progress import say
 from trader_desk.store.pit import OPEN_END, Version, last_vintage, upsert_versions
 
 EARLIEST_REALTIME = date(1776, 7, 4)  # FRED's documented minimum real-time date
 PAGE = 100_000
+VINTAGE_CHUNK = 1_900  # FRED allows 2,000 vintage dates per real-time request
 
 
 class FredSource(Protocol):
@@ -47,7 +50,7 @@ class FredClient:
         cfg = config.settings()["fred"]
         self.api_key = api_key
         self.base = cfg["base_url"]
-        self.timeout = cfg["timeout_seconds"]
+        self.timeout = (cfg["connect_timeout_seconds"], cfg["read_timeout_seconds"])
         self.retries = cfg["retries"]
         self.limiter = limiter or RateLimiter(cfg["requests_per_minute"])
         self.raw_dir = raw_dir
@@ -56,8 +59,11 @@ class FredClient:
 
     def _get(self, endpoint: str, label: str, **params) -> dict:
         params = {**params, "api_key": self.api_key, "file_type": "json"}
+        self._n += 1
+        t0 = time.monotonic()
         doc = get_json(f"{self.base}/{endpoint}", params, limiter=self.limiter, retries=self.retries,
-                       timeout=self.timeout, session=self.session)
+                       timeout=self.timeout, session=self.session, label=f"{endpoint} {label}")
+        say("    request %d: %s %s, %.1fs", self._n, endpoint, label, time.monotonic() - t0)
         self._land(label, doc)
         return doc
 
@@ -66,7 +72,6 @@ class FredClient:
             return
         folder = self.raw_dir / "fred" / date.today().isoformat()
         folder.mkdir(parents=True, exist_ok=True)
-        self._n += 1
         stamp = datetime.now().strftime("%H%M%S")
         with gzip.open(folder / f"{label}_{stamp}_{self._n:04d}.json.gz", "wt") as fh:
             json.dump(doc, fh)
@@ -85,12 +90,34 @@ class FredClient:
                 return out
 
     def observations(self, series_id: str, realtime_start: date) -> list[dict]:
+        """Every value version from `realtime_start` on.
+
+        FRED answers 400 when a real-time range spans more than 2,000 vintage
+        dates, which daily market series do (one vintage per day). So the range
+        is split at vintage dates into windows of at most VINTAGE_CHUNK
+        vintages. Windows touch (each ends the day before the next starts), so
+        a value FRED clips at a window edge is re-joined by the upsert.
+        """
+        vintages = [d for d in self.vintage_dates(series_id, realtime_start) if d >= realtime_start]
+        if len(vintages) <= VINTAGE_CHUNK:
+            return self._observations_window(series_id, realtime_start, OPEN_END)
+        starts = [realtime_start] + vintages[VINTAGE_CHUNK::VINTAGE_CHUNK]
+        ends = [s - timedelta(days=1) for s in starts[1:]] + [OPEN_END]
+        say("    %s: %d vintages, fetching in %d windows", series_id, len(vintages), len(starts))
+        out: list[dict] = []
+        for i, (a, b) in enumerate(zip(starts, ends), 1):
+            rows = self._observations_window(series_id, a, b)
+            say("    %s: window %d/%d (%s to %s): %d rows", series_id, i, len(starts), a, b, len(rows))
+            out += rows
+        return out
+
+    def _observations_window(self, series_id: str, start: date, end: date) -> list[dict]:
         out: list[dict] = []
         offset = 0
         while True:
             try:
                 doc = self._get("series/observations", f"{series_id}_obs", series_id=series_id,
-                                realtime_start=realtime_start.isoformat(), realtime_end=OPEN_END.isoformat(),
+                                realtime_start=start.isoformat(), realtime_end=end.isoformat(),
                                 output_type=1, limit=PAGE, offset=offset)
             except HttpError as exc:
                 if exc.status == 400 and "ALFRED" in exc.body and offset == 0:

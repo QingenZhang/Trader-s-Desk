@@ -119,23 +119,24 @@ def upsert_versions(
                 if _same(cover[2], v.value):
                     if v.realtime_end < cover[1] and cover[1] == OPEN_END:
                         cover[1] = v.realtime_end
-                        cover[3] = True
+                        cover[3] = cover[3] if cover[3] == "new" else True
                     continue
                 if cover[0] == v.realtime_start:
                     # Same vintage date, different value: the source corrected
                     # itself. Close nothing; record as a revision in place.
                     cover[2] = v.value
-                    cover[3] = "value"
+                    cover[3] = cover[3] if cover[3] == "new" else "value"
                     revised_count += 1
                     continue
                 cover[1] = v.realtime_start - timedelta(days=1)
-                cover[3] = True
+                cover[3] = cover[3] if cover[3] == "new" else True
             else:
                 before = [r for r in rows if r[1] < v.realtime_start]
                 prev = before[-1] if before else None
                 if prev is not None and prev[1] == v.realtime_start - timedelta(days=1) and _same(prev[2], v.value):
                     prev[1] = v.realtime_end
-                    prev[3] = True
+                    if prev[3] != "new":
+                        prev[3] = True
                     continue
             nxt = [r for r in rows if r[0] > v.realtime_start]
             end = v.realtime_end
@@ -144,7 +145,6 @@ def upsert_versions(
             row = [v.realtime_start, end, v.value, "new"]
             rows.append(row)
             rows.sort(key=lambda r: r[0])
-            inserts.append((series_key, obs, v.value, v.realtime_start, end, entered_by, run_id))
             if had_rows or len(rows) > 1:
                 revised_count += 1
             else:
@@ -152,6 +152,10 @@ def upsert_versions(
             had_rows = True
         stored[obs] = rows
 
+    # New rows are written from their final state, so a later version in the
+    # same batch can still close or extend them.
+    inserts = [(series_key, obs, r[2], r[0], r[1], entered_by, run_id)
+               for obs, rows in stored.items() for r in rows if r[3] == "new"]
     updates = [
         (r[1], r[2], series_key, obs, r[0])
         for obs, rows in stored.items()
