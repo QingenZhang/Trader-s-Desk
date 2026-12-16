@@ -18,6 +18,8 @@ Behavior is described only in the design doc, and shapes and numbers only in the
 
 First module: M1 Macro and data layer ([design](design/m1-macro-and-data-layer.md), [spec](specs/m1-macro-and-data-layer.md)).
 
+M5 Portfolio constructor ([design](design/m5-portfolio-constructor.md), [spec](specs/m5-portfolio-constructor.md)) is designed ahead of M2 to M4 (build order unchanged). Its inputs from those modules are written as proposed interfaces for their designs to confirm.
+
 Parked designs, agreed but not scheduled, have a design doc only; their spec is written when work starts, after the design is re-assessed: [M1 extension: recession probability model](design/m1-ext-recession-probability.md).
 
 Visual demos live in [demo/](demo/). The [M1 Macro page preview](demo/m1-macro-preview.html) is a static mockup with dummy numbers of the page in section 6.8 of the M1 design (open the HTML file in a browser, or see the [screenshot](demo/m1-macro-preview.png)).
